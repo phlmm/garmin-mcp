@@ -1,0 +1,471 @@
+from __future__ import annotations
+
+import asyncio
+import datetime
+import io
+import json
+import os
+import stat
+import sys
+import zipfile
+from pathlib import Path
+from typing import Any
+
+import pytest
+from garminconnect import GarminConnectAuthenticationError
+from mcp.client.session import ClientSession
+from mcp.client.stdio import StdioServerParameters, stdio_client
+from mcp.server.mcpserver.exceptions import ToolError
+
+from garmin_mcp import auth, server
+
+EXPECTED_TOOLS = {
+    "get_user_and_devices",
+    "get_daily_health",
+    "get_steps_range",
+    "get_sleep_and_hrv",
+    "list_activities",
+    "get_activity_details",
+    "list_workouts",
+    "get_training_metrics",
+    "get_body_and_hydration",
+    "download_activity_file",
+}
+
+
+class FakeInnerClient:
+    def __init__(self, should_dump: bool = True) -> None:
+        self.dumped_paths: list[str] = []
+        self._should_dump = should_dump
+
+    def dump(self, path: str) -> None:
+        self.dumped_paths.append(path)
+        if not self._should_dump:
+            return
+        token_file = Path(path) / "garmin_tokens.json"
+        token_file.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        token_file.write_text(json.dumps({"di_token": "abc"}), encoding="utf-8")
+
+
+class FakeAuthGarmin:
+    def __init__(
+        self,
+        email: str | None = None,
+        password: str | None = None,
+        return_on_mfa: bool = False,
+        **_: Any,
+    ) -> None:
+        self.email = email
+        self.password = password
+        self.return_on_mfa = return_on_mfa
+        self.client = FakeInnerClient()
+        self.resumed_with: tuple[Any, str] | None = None
+        self.loaded_from: str | None = None
+
+    def login(self, tokenstore: str | None = None) -> tuple[str | None, Any]:
+        if tokenstore:
+            self.loaded_from = tokenstore
+            token_file = Path(tokenstore) / "garmin_tokens.json"
+            if not token_file.is_file():
+                raise GarminConnectAuthenticationError("missing token")
+            return None, None
+        if self.return_on_mfa and self.email == "mfa@example.com":
+            return "needs_mfa", {"ticket": "state-123"}
+        return None, None
+
+    def resume_login(self, client_state: Any, mfa_code: str) -> tuple[None, None]:
+        self.resumed_with = (client_state, mfa_code)
+        return None, None
+
+    def get_full_name(self) -> str:
+        return "Jane Runner"
+
+
+class FakeDataGarmin:
+    def __init__(self) -> None:
+        self.calls: list[tuple[str, tuple[Any, ...]]] = []
+        self.fail_auth_once = False
+        self.fail_hill = False
+        self.download_payloads: dict[Any, bytes] = {}
+
+    def _check_auth(self) -> None:
+        if self.fail_auth_once:
+            self.fail_auth_once = False
+            raise GarminConnectAuthenticationError("token expired")
+
+    def get_full_name(self) -> str:
+        self._check_auth()
+        return "Jane Runner"
+
+    def get_unit_system(self) -> str:
+        return "metric"
+
+    def get_devices(self) -> list[dict[str, Any]]:
+        return [{"deviceId": 1, "productDisplayName": "Forerunner 965"}]
+
+    def get_user_summary(self, cdate: str) -> dict[str, Any]:
+        self._check_auth()
+        return {"calendarDate": cdate, "totalSteps": 10250}
+
+    def get_heart_rates(self, cdate: str) -> dict[str, Any]:
+        return {"restingHeartRate": 48, "heartRateValues": [[1, 50], [2, 52]]}
+
+    def get_stress_data(self, cdate: str) -> dict[str, Any]:
+        return {"avgStressLevel": 24, "stressValuesArray": [[1, 20]]}
+
+    def get_body_battery(self, startdate: str, enddate: str) -> list[dict[str, Any]]:
+        return [{"charged": 60, "bodyBatteryValuesArray": [[1, 80]]}]
+
+    def get_spo2_data(self, cdate: str) -> dict[str, Any]:
+        return {"averageSpO2": 97, "spo2ValuesArray": [[1, 97]]}
+
+    def get_respiration_data(self, cdate: str) -> dict[str, Any]:
+        return {"avgWakingRespirationValue": 14, "respirationValuesArray": [[1, 14]]}
+
+    def get_daily_steps(self, start: str, end: str) -> list[dict[str, Any]]:
+        return [{"calendarDate": start, "totalSteps": 9000}]
+
+    def get_sleep_data(self, cdate: str) -> dict[str, Any]:
+        return {
+            "dailySleepDTO": {"sleepScores": {"overall": {"value": 84}}},
+            "sleepLevels": [{"activityLevel": 1.0}],
+            "sleepMovement": [[1, 2], [3, 4]],
+        }
+
+    def get_hrv_data(self, cdate: str) -> dict[str, Any]:
+        return {"hrvSummary": {"lastNightAvg": 65}, "hrvReadings": [{"hrvValue": 65}]}
+
+    def get_activities(
+        self, start: int = 0, limit: int = 20, activitytype: str | None = None
+    ) -> list[dict[str, Any]]:
+        return [{"activityId": 12345, "activityType": {"typeKey": activitytype or "running"}}]
+
+    def get_activities_by_date(
+        self,
+        startdate: str,
+        enddate: str | None = None,
+        activitytype: str | None = None,
+    ) -> list[dict[str, Any]]:
+        return [{"activityId": 67890, "startDate": startdate, "endDate": enddate}]
+
+    def get_activity(self, activity_id: str) -> dict[str, Any]:
+        return {"activityId": int(activity_id), "geoPolylineDTO": [1, 2, 3]}
+
+    def get_activity_splits(self, activity_id: str) -> dict[str, Any]:
+        return {"lapDTOs": [{"lapIndex": 1}]}
+
+    def get_activity_split_summaries(self, activity_id: str) -> dict[str, Any]:
+        return {"splitSummaries": [{"splitType": "INTERVAL_ACTIVE"}]}
+
+    def get_activity_hr_in_timezones(self, activity_id: str) -> list[dict[str, Any]]:
+        return [{"zoneNumber": 2, "secsInZone": 600}]
+
+    def get_activity_exercise_sets(self, activity_id: str) -> dict[str, Any]:
+        return {"exerciseSets": []}
+
+    def get_activity_details(self, activity_id: str) -> dict[str, Any]:
+        return {"activityDetailMetrics": [{"metrics": [1, 2]}]}
+
+    def get_workouts(self, start: int = 0, limit: int = 20) -> list[dict[str, Any]]:
+        return [{"workoutId": 99, "workoutName": "Threshold 5x1k"}]
+
+    def get_training_readiness(self, cdate: str) -> list[dict[str, Any]]:
+        return [{"score": 78}]
+
+    def get_training_status(self, cdate: str) -> dict[str, Any]:
+        return {"mostRecentTrainingStatus": {"latestTrainingStatusData": {"trainingStatusFeedbackPhrase": "PRODUCTIVE"}}}
+
+    def get_max_metrics(self, cdate: str) -> dict[str, Any]:
+        return {"generic": {"vo2MaxValue": 55.0}}
+
+    def get_race_predictions(self) -> dict[str, Any]:
+        return {"time5K": 1200}
+
+    def get_endurance_score(self, cdate: str) -> dict[str, Any]:
+        return {"overallScore": 7200}
+
+    def get_hill_score(self, cdate: str) -> dict[str, Any]:
+        if self.fail_hill:
+            raise RuntimeError("Hill score not supported on device")
+        return {"overallScore": 64}
+
+    def get_body_composition(self, startdate: str, enddate: str) -> dict[str, Any]:
+        return {"totalAverage": {"weight": 72000}}
+
+    def get_weigh_ins(self, startdate: str, enddate: str) -> dict[str, Any]:
+        return {"dailyWeightSummaries": []}
+
+    def get_hydration_data(self, cdate: str) -> dict[str, Any]:
+        return {"valueInML": 2200}
+
+    def get_blood_pressure(self, startdate: str, enddate: str) -> dict[str, Any]:
+        return {"measurementSummaries": []}
+
+    def download_activity(self, activity_id: str, dl_fmt: Any) -> bytes:
+        return self.download_payloads[dl_fmt]
+
+
+def test_input_validators() -> None:
+    assert server._parse_date(None) == datetime.date.today().isoformat()
+    assert server._parse_date("2026-12-04") == "2026-12-04"
+    with pytest.raises(ValueError):
+        server._parse_date("20261204")
+    with pytest.raises(ValueError):
+        server._parse_date("2026-13-01")
+
+    assert server._parse_date_range("2026-12-01", "2026-12-04") == ("2026-12-01", "2026-12-04")
+    with pytest.raises(ValueError):
+        server._parse_date_range("2026-12-05", "2026-12-04")
+
+    assert server._validate_activity_id(42) == "42"
+    with pytest.raises(ValueError):
+        server._validate_activity_id(0)
+    with pytest.raises(ValueError):
+        server._validate_activity_id(True)  # type: ignore[arg-type]
+
+    assert server._validate_pagination(0, 20) == (0, 20)
+    with pytest.raises(ValueError):
+        server._validate_pagination(-1, 20)
+    with pytest.raises(ValueError):
+        server._validate_pagination(0, 101)
+
+
+def test_harden_permissions_and_missing_tokens(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    token_dir = tmp_path / "tokens"
+    token_dir.mkdir(mode=0o755)
+    token_file = token_dir / "garmin_tokens.json"
+    token_file.write_text("{}", encoding="utf-8")
+    token_file.chmod(0o644)
+
+    auth._harden_permissions(token_dir)
+    assert stat.S_IMODE(token_dir.stat().st_mode) == 0o700
+    assert stat.S_IMODE(token_file.stat().st_mode) == 0o600
+
+    empty_dir = tmp_path / "missing"
+    monkeypatch.setenv("GARMIN_TOKEN_DIR", str(empty_dir))
+    session = auth.GarminSession()
+    with pytest.raises(RuntimeError, match="garmin-mcp-login"):
+        session.get_client()
+
+
+def test_session_reloads_on_auth_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    token_dir = tmp_path / "tokens"
+    token_dir.mkdir(mode=0o700)
+    (token_dir / "garmin_tokens.json").write_text("{}", encoding="utf-8")
+    monkeypatch.setenv("GARMIN_TOKEN_DIR", str(token_dir))
+
+    clients: list[FakeDataGarmin] = []
+
+    class ReloadGarmin(FakeDataGarmin):
+        def __init__(self) -> None:
+            super().__init__()
+            if not clients:
+                self.fail_auth_once = True
+            clients.append(self)
+
+        def login(self, tokenstore: str | None = None) -> tuple[None, None]:
+            return None, None
+
+    monkeypatch.setattr(auth, "Garmin", ReloadGarmin)
+    session = auth.GarminSession()
+    name = session.call(lambda client: client.get_full_name())
+    assert name == "Jane Runner"
+    assert len(clients) == 2
+
+    class AlwaysFailGarmin(ReloadGarmin):
+        def get_full_name(self) -> str:
+            raise GarminConnectAuthenticationError("still invalid")
+
+    monkeypatch.setattr(auth, "Garmin", AlwaysFailGarmin)
+    session.reset()
+    with pytest.raises(RuntimeError, match="expired or was rejected"):
+        session.call(lambda client: client.get_full_name())
+
+
+def test_cli_login_standard_mfa_and_status(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    token_dir = tmp_path / "tokens"
+    monkeypatch.setattr(auth, "Garmin", FakeAuthGarmin)
+    monkeypatch.setenv("GARMIN_PASSWORD", "secret-pass")
+
+    rc = auth.main(["--email", "user@example.com", "--token-dir", str(token_dir)])
+    assert rc == 0
+    out = capsys.readouterr().out
+    assert "[OK] Saved Garmin tokens" in out
+    token_file = token_dir / "garmin_tokens.json"
+    assert token_file.is_file()
+    assert stat.S_IMODE(token_dir.stat().st_mode) == 0o700
+    assert stat.S_IMODE(token_file.stat().st_mode) == 0o600
+
+    rc_status = auth.main(["--status", "--token-dir", str(token_dir)])
+    assert rc_status == 0
+    assert "[OK] Authenticated as Jane Runner" in capsys.readouterr().out
+
+    mfa_dir = tmp_path / "mfa_tokens"
+    monkeypatch.setattr("builtins.input", lambda _: "654321")
+    rc_mfa = auth.main(["--email", "mfa@example.com", "--token-dir", str(mfa_dir)])
+    assert rc_mfa == 0
+    assert (mfa_dir / "garmin_tokens.json").is_file()
+
+
+def test_compact_payload() -> None:
+    raw = {
+        "restingHeartRate": 48,
+        "heartRateValues": [[1, 50], [2, 55]],
+        "nested": {"hrvReadings": [1, 2, 3]},
+    }
+    compacted = server._compact_payload(raw, include_timeseries=False)
+    assert compacted["restingHeartRate"] == 48
+    assert "2 samples omitted" in compacted["heartRateValues"]
+    assert "3 samples omitted" in compacted["nested"]["hrvReadings"]
+    assert server._compact_payload(raw, include_timeseries=True) == raw
+
+
+def test_all_mcp_tools_and_downloads(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake_client = FakeDataGarmin()
+    monkeypatch.setattr(server.session, "call", lambda fn: fn(fake_client))
+
+    tools = asyncio.run(server.mcp.list_tools())
+    assert {tool.name for tool in tools} == EXPECTED_TOOLS
+
+    res_user = asyncio.run(server.mcp.call_tool("get_user_and_devices", {}))
+    assert res_user.is_error is False
+    assert res_user.structured_content["full_name"] == "Jane Runner"
+
+    res_health = asyncio.run(
+        server.mcp.call_tool("get_daily_health", {"date": "2026-12-04"})
+    )
+    assert "2 samples omitted" in res_health.structured_content["heart_rate"]["heartRateValues"]
+
+    res_steps = asyncio.run(
+        server.mcp.call_tool(
+            "get_steps_range",
+            {"start_date": "2026-12-01", "end_date": "2026-12-04"},
+        )
+    )
+    assert res_steps.structured_content["daily_steps"][0]["totalSteps"] == 9000
+
+    res_sleep = asyncio.run(
+        server.mcp.call_tool(
+            "get_sleep_and_hrv", {"date": "2026-12-04", "include_timeseries": True}
+        )
+    )
+    assert len(res_sleep.structured_content["sleep"]["sleepMovement"]) == 2
+
+    res_list = asyncio.run(
+        server.mcp.call_tool(
+            "list_activities",
+            {"start_date": "2026-12-01", "end_date": "2026-12-04"},
+        )
+    )
+    assert res_list.structured_content["count"] == 1
+
+    res_offset = asyncio.run(
+        server.mcp.call_tool(
+            "list_activities",
+            {"limit": 5, "start": 0, "activity_type": "running"},
+        )
+    )
+    assert res_offset.structured_content["activities"][0]["activityType"]["typeKey"] == "running"
+
+    with pytest.raises(ToolError, match="start_date is required"):
+        asyncio.run(
+            server.mcp.call_tool("list_activities", {"end_date": "2026-12-04"})
+        )
+
+    def _raise_auth() -> None:
+        raise GarminConnectAuthenticationError("expired")
+
+    with pytest.raises(GarminConnectAuthenticationError):
+        server._safe_section(_raise_auth)
+
+    res_act = asyncio.run(
+        server.mcp.call_tool(
+            "get_activity_details", {"activity_id": 12345, "include_timeseries": True}
+        )
+    )
+    assert "details" in res_act.structured_content
+
+    res_work = asyncio.run(server.mcp.call_tool("list_workouts", {}))
+    assert res_work.structured_content["workouts"][0]["workoutId"] == 99
+
+    fake_client.fail_hill = True
+    res_train = asyncio.run(
+        server.mcp.call_tool("get_training_metrics", {"date": "2026-12-04"})
+    )
+    assert "unavailable" in res_train.structured_content["hill_score"]
+    assert res_train.structured_content["race_predictions"]["time5K"] == 1200
+
+    res_body = asyncio.run(
+        server.mcp.call_tool(
+            "get_body_and_hydration",
+            {"start_date": "2026-12-01", "end_date": "2026-12-04"},
+        )
+    )
+    assert res_body.structured_content["hydration"]["valueInML"] == 2200
+
+    zip_buf = io.BytesIO()
+    with zipfile.ZipFile(zip_buf, "w") as zf:
+        zf.writestr("12345_ACTIVITY.fit", b"FITDATA123")
+    fake_client.download_payloads[server.Garmin.ActivityDownloadFormat.ORIGINAL] = zip_buf.getvalue()
+    fake_client.download_payloads[server.Garmin.ActivityDownloadFormat.GPX] = b"<gpx/>"
+
+    res_fit = asyncio.run(
+        server.mcp.call_tool(
+            "download_activity_file",
+            {"activity_id": 12345, "fmt": "FIT", "output_dir": str(tmp_path)},
+        )
+    )
+    fit_path = Path(res_fit.structured_content["file_path"])
+    assert fit_path.name == "activity_12345.fit"
+    assert fit_path.read_bytes() == b"FITDATA123"
+
+    res_zip = asyncio.run(
+        server.mcp.call_tool(
+            "download_activity_file",
+            {"activity_id": 12345, "fmt": "ORIGINAL", "output_dir": str(tmp_path)},
+        )
+    )
+    assert Path(res_zip.structured_content["file_path"]).name == "activity_12345.zip"
+
+    res_gpx = asyncio.run(
+        server.mcp.call_tool(
+            "download_activity_file",
+            {"activity_id": 12345, "fmt": "GPX", "output_dir": str(tmp_path)},
+        )
+    )
+    assert Path(res_gpx.structured_content["file_path"]).read_bytes() == b"<gpx/>"
+
+    with pytest.raises(ToolError, match="Unsupported format"):
+        asyncio.run(
+            server.mcp.call_tool(
+                "download_activity_file",
+                {"activity_id": 12345, "fmt": "EXE", "output_dir": str(tmp_path)},
+            )
+        )
+
+
+def test_stdio_subprocess_handshake(tmp_path: Path) -> None:
+    async def _run_handshake() -> set[str]:
+        params = StdioServerParameters(
+            command=str(Path(sys.executable).with_name("garmin-mcp")),
+            env={
+                "PATH": os.environ.get("PATH", ""),
+                "GARMIN_TOKEN_DIR": str(tmp_path / "tokens"),
+            },
+        )
+        with open(os.devnull, "w", encoding="utf-8") as devnull:
+            async with stdio_client(params, errlog=devnull) as (read_stream, write_stream):
+                async with ClientSession(read_stream, write_stream) as client_session:
+                    await client_session.initialize()
+                    listed = await client_session.list_tools()
+                    return {tool.name for tool in listed.tools}
+
+    assert asyncio.run(_run_handshake()) == EXPECTED_TOOLS
