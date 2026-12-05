@@ -11,6 +11,7 @@ requires-python = ">=3.11"
 dependencies = [
     "mcp>=2.0",
     "garminconnect>=0.3.21",
+    "matplotlib>=3.9",
 ]
 
 [project.optional-dependencies]
@@ -21,6 +22,10 @@ dev = [
 [project.scripts]
 garmin-mcp = "garmin_mcp.server:main"
 garmin-mcp-login = "garmin_mcp.auth:main"
+garmin-mcp-sync = "garmin_mcp.sync:main"
+garmin-mcp-report = "garmin_mcp.report:main"
+garmin-mcp-gdrive-auth = "garmin_mcp.gdrive:main"
+garmin-mcp-promote = "garmin_mcp.promote:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]

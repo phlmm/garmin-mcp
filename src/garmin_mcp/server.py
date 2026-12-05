@@ -5,6 +5,7 @@ import io
 import logging
 import os
 import re
+import sqlite3
 import sys
 import zipfile
 from pathlib import Path
@@ -29,8 +30,17 @@ logger = logging.getLogger(__name__)
 mcp = MCPServer("garmin-connect")
 
 DEFAULT_EXPORT_DIR = "~/Downloads/garmin-exports"
+DEFAULT_DATA_DIR = "~/garmin-health-data"
 MAX_FIT_BYTES = 100 * 1024 * 1024
 DATE_PATTERN = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+READ_ONLY_SQL_START = re.compile(
+    r"^(?:SELECT|WITH|EXPLAIN|PRAGMA\s+(?:TABLE_INFO|TABLE_LIST)\b)",
+    re.IGNORECASE,
+)
+FORBIDDEN_SQL_KEYWORDS = re.compile(
+    r"\b(?:INSERT|UPDATE|DELETE|DROP|ALTER|ATTACH|DETACH|CREATE|REPLACE|VACUUM|REINDEX|ANALYZE)\b",
+    re.IGNORECASE,
+)
 
 TIMESERIES_KEYS = frozenset(
     {
@@ -148,6 +158,89 @@ def get_user_and_devices() -> dict[str, Any]:
     return _run_tool(lambda: session.call(_fetch))
 
 
+def _parse_gmt_ms(ts: Any) -> int | None:
+    """Parse a Garmin GMT timestamp string or epoch ms into epoch milliseconds."""
+    if isinstance(ts, (int, float)) and not isinstance(ts, bool):
+        return int(ts)
+    if not isinstance(ts, str) or not ts.strip():
+        return None
+    clean = ts.strip().replace("Z", "")
+    if "." in clean:
+        clean = clean.split(".", 1)[0]
+    try:
+        dt = datetime.datetime.fromisoformat(clean).replace(tzinfo=datetime.timezone.utc)
+        return int(dt.timestamp() * 1000)
+    except ValueError:
+        return None
+
+
+def _enrich_auto_events(events: Any, hr_data: Any, stress_data: Any) -> Any:
+    """Attach avg_hr, max_hr, and body_battery_diff to Move IQ event dicts."""
+    if not isinstance(events, list):
+        return events
+
+    hr_samples: list[tuple[int, float]] = []
+    if isinstance(hr_data, dict):
+        for pair in hr_data.get("heartRateValues") or []:
+            if (
+                isinstance(pair, list)
+                and len(pair) >= 2
+                and isinstance(pair[0], (int, float))
+                and isinstance(pair[1], (int, float))
+                and pair[1] > 0
+            ):
+                hr_samples.append((int(pair[0]), float(pair[1])))
+
+    bb_samples: list[tuple[int, float]] = []
+    if isinstance(stress_data, dict):
+        for row in stress_data.get("bodyBatteryValuesArray") or []:
+            if not isinstance(row, list) or not isinstance(row[0], (int, float)):
+                continue
+            level: Any = None
+            if len(row) >= 3 and isinstance(row[2], (int, float)) and row[2] >= 0:
+                level = row[2]
+            elif len(row) == 2 and isinstance(row[1], (int, float)) and row[1] >= 0:
+                level = row[1]
+            if level is not None:
+                bb_samples.append((int(row[0]), float(level)))
+
+    enriched: list[Any] = []
+    for ev in events:
+        if not isinstance(ev, dict):
+            enriched.append(ev)
+            continue
+        item = dict(ev)
+        t0 = _parse_gmt_ms(item.get("startTimestampGMT"))
+        t1 = _parse_gmt_ms(item.get("endTimestampGMT"))
+        if t0 is not None and t1 is None:
+            dur_min = item.get("duration")
+            if isinstance(dur_min, (int, float)) and dur_min > 0:
+                t1 = t0 + int(dur_min * 60_000)
+
+        avg_hr: int | None = None
+        max_hr: int | None = None
+        hr_count = 0
+        bb_diff: int | None = None
+
+        if t0 is not None and t1 is not None:
+            hr_win = [v for ts, v in hr_samples if t0 <= ts <= t1]
+            hr_count = len(hr_win)
+            if hr_win:
+                avg_hr = int(round(sum(hr_win) / len(hr_win)))
+                max_hr = int(round(max(hr_win)))
+            bb_win = [v for ts, v in bb_samples if (t0 - 180_000) <= ts <= (t1 + 180_000)]
+            if len(bb_win) >= 2:
+                bb_diff = int(round(bb_win[-1] - bb_win[0]))
+
+        item["avg_hr"] = avg_hr
+        item["max_hr"] = max_hr
+        item["body_battery_diff"] = bb_diff
+        item["hr_samples"] = hr_count
+        item["hr_enriched"] = True
+        enriched.append(item)
+    return enriched
+
+
 @mcp.tool()
 def get_daily_health(
     date: str | None = None,
@@ -159,16 +252,22 @@ def get_daily_health(
         target_date = _parse_date(date)
 
         def _fetch(client: Any) -> dict[str, Any]:
+            hr_raw = _safe_section(client.get_heart_rates, target_date)
+            stress_raw = _safe_section(client.get_stress_data, target_date)
+            events_raw = _safe_section(client.get_all_day_events, target_date)
             payload = {
                 "date": target_date,
                 "summary": _safe_section(client.get_user_summary, target_date),
-                "heart_rate": _safe_section(client.get_heart_rates, target_date),
-                "stress": _safe_section(client.get_stress_data, target_date),
+                "heart_rate": hr_raw,
+                "stress": stress_raw,
                 "body_battery": _safe_section(
                     client.get_body_battery, target_date, target_date
                 ),
                 "spo2": _safe_section(client.get_spo2_data, target_date),
                 "respiration": _safe_section(client.get_respiration_data, target_date),
+                "auto_detected_events": _enrich_auto_events(
+                    events_raw, hr_raw, stress_raw
+                ),
             }
             return _compact_payload(payload, include_timeseries)
 
@@ -419,6 +518,115 @@ def download_activity_file(
             "file_path": str(out_path),
             "size_bytes": len(payload),
         }
+
+    return _run_tool(_run)
+
+
+@mcp.tool()
+def get_auto_detected_activities(
+    date: str | None = None,
+    enrich: bool = False,
+) -> dict[str, Any]:
+    """Get Garmin Move IQ auto-detected activity events for a date (YYYY-MM-DD)."""
+
+    def _run() -> dict[str, Any]:
+        target_date = _parse_date(date)
+
+        def _fetch(client: Any) -> dict[str, Any]:
+            events = _safe_section(client.get_all_day_events, target_date)
+            if enrich and isinstance(events, list) and events:
+                hr_raw = _safe_section(client.get_heart_rates, target_date)
+                stress_raw = _safe_section(client.get_stress_data, target_date)
+                events = _enrich_auto_events(events, hr_raw, stress_raw)
+            return {
+                "date": target_date,
+                "events": events,
+            }
+
+        return session.call(_fetch)
+
+    return _run_tool(_run)
+
+
+@mcp.tool()
+def get_records_and_gear() -> dict[str, Any]:
+    """Get personal records, PR type definitions, gear mileage, lactate threshold, and goals."""
+
+    def _fetch(client: Any) -> dict[str, Any]:
+        return {
+            "personal_records": _safe_section(client.get_personal_record),
+            "personal_record_types": _safe_section(client.get_personal_record_types),
+            "gear": _safe_section(client.get_gear_list),
+            "lactate_threshold": _safe_section(client.get_lactate_threshold),
+            "goals": _safe_section(client.get_goals),
+        }
+
+    return _run_tool(lambda: session.call(_fetch))
+
+
+def _validate_read_only_sql(sql: str) -> str:
+    """Validate that SQL is a single read-only query without write statements."""
+    clean = sql.strip()
+    if clean.endswith(";"):
+        clean = clean[:-1].rstrip()
+    if not clean:
+        raise ValueError("SQL query must not be empty.")
+    stripped_literals = re.sub(r"'(?:''|[^'])*'", "''", clean)
+    if ";" in stripped_literals:
+        raise ValueError("Multiple SQL statements are not permitted.")
+    if not READ_ONLY_SQL_START.match(clean):
+        raise ValueError(
+            "Only read-only SELECT, WITH, EXPLAIN, or PRAGMA table_info/table_list queries are allowed."
+        )
+    if FORBIDDEN_SQL_KEYWORDS.search(stripped_literals):
+        raise ValueError("Write or schema-modifying SQL statements are not permitted.")
+    return clean
+
+
+@mcp.tool()
+def query_local_health_db(
+    sql: str,
+    max_rows: int = 100,
+    data_dir: str | None = None,
+) -> dict[str, Any]:
+    """Run a read-only SQL query against the local synced Garmin SQLite database (health.db)."""
+
+    def _run() -> dict[str, Any]:
+        if isinstance(max_rows, bool) or not isinstance(max_rows, int) or not (1 <= max_rows <= 1000):
+            raise ValueError("max_rows must be an integer between 1 and 1000.")
+        clean_sql = _validate_read_only_sql(sql)
+
+        base = data_dir or os.environ.get("GARMIN_DATA_DIR") or DEFAULT_DATA_DIR
+        db_path = Path(base).expanduser().resolve() / "health.db"
+        if not db_path.is_file():
+            raise RuntimeError(
+                f"Local health database not found at {db_path}. "
+                "Run 'garmin-mcp-sync' first to populate it."
+            )
+
+        try:
+            conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+        except sqlite3.Error as exc:
+            raise ValueError(f"Failed to open SQLite database: {exc}") from exc
+
+        try:
+            conn.execute("PRAGMA query_only = ON")
+            cursor = conn.execute(clean_sql)
+            columns = [desc[0] for desc in (cursor.description or [])]
+            fetched = cursor.fetchmany(max_rows + 1)
+            truncated = len(fetched) > max_rows
+            rows_slice = fetched[:max_rows]
+            return {
+                "db_path": str(db_path),
+                "columns": columns,
+                "row_count": len(rows_slice),
+                "truncated": truncated,
+                "rows": [dict(zip(columns, row)) for row in rows_slice],
+            }
+        except sqlite3.Error as exc:
+            raise ValueError(f"SQL query error: {exc}") from exc
+        finally:
+            conn.close()
 
     return _run_tool(_run)
 

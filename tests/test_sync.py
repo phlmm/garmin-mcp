@@ -1,0 +1,1019 @@
+from __future__ import annotations
+
+import asyncio
+import csv
+import datetime
+import io
+import json
+import stat
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from garmin_mcp import auth, gdrive, promote, report, server, sync
+
+
+class FakeMcpClient:
+    """In-memory fake matching McpGarminClient.call_tool for sync tests."""
+
+    def __init__(
+        self,
+        *,
+        today: datetime.date,
+        activities_pages: dict[int, list[dict[str, Any]]] | None = None,
+        weigh_ins_by_year: dict[str, list[dict[str, Any]]] | None = None,
+        rate_limit_on_dates: set[str] | None = None,
+        auto_events_by_date: dict[str, list[dict[str, Any]]] | None = None,
+        activity_details_by_id: dict[int, dict[str, Any]] | None = None,
+    ) -> None:
+        self.today = today
+        self.calls: list[tuple[str, dict[str, Any]]] = []
+        self.activities_pages = activities_pages or {}
+        self.weigh_ins_by_year = weigh_ins_by_year or {}
+        self.rate_limit_on_dates = rate_limit_on_dates or set()
+        self.auto_events_by_date = auto_events_by_date or {}
+        self.activity_details_by_id = activity_details_by_id or {}
+
+    async def __aenter__(self) -> FakeMcpClient:
+        return self
+
+    async def __aexit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        return None
+
+    async def call_tool(
+        self, name: str, arguments: dict[str, Any] | None = None
+    ) -> dict[str, Any]:
+        args = dict(arguments or {})
+        self.calls.append((name, args))
+
+        if name == "get_user_and_devices":
+            return {
+                "full_name": "Philipm",
+                "unit_system": "metric",
+                "devices": [
+                    {"productDisplayName": "fenix 7X Sapphire Solar"},
+                    {"productDisplayName": "Index S2 Smart Scale"},
+                ],
+            }
+
+        if name == "list_workouts":
+            return {"count": 1, "workouts": [{"workoutId": 1, "workoutName": "Base Run"}]}
+
+        if name == "get_records_and_gear":
+            return {
+                "personal_records": [
+                    {
+                        "typeId": 3,
+                        "activityType": "running",
+                        "activityId": 1,
+                        "activityName": "Sofia Base",
+                        "activityStartDateTimeLocalFormatted": "2026-12-04T07:30:00.0",
+                        "value": 1380.0,
+                    },
+                    {
+                        "typeId": 12,
+                        "activityType": None,
+                        "activityId": None,
+                        "activityName": None,
+                        "activityStartDateTimeLocalFormatted": None,
+                        "value": 39681.0,
+                    },
+                ],
+                "personal_record_types": [
+                    {"id": 3, "key": "pr.label.5k.run"},
+                    {"id": 12, "key": "pr.label.steps.best.day"},
+                ],
+                "gear": [
+                    {
+                        "uuid": "g-1",
+                        "gearType": "BIKE",
+                        "brand": "scott",
+                        "name": "",
+                        "status": "ACTIVE",
+                        "firstUseDate": "2017-05-05",
+                        "numActivitiesLinked": 500,
+                        "distanceUsedMeters": 900000.0,
+                        "maxUsageDistanceMeters": 1000000.0,
+                        "durationUsedSeconds": 360000,
+                    }
+                ],
+                "lactate_threshold": {
+                    "speed_and_heart_rate": {
+                        "calendarDate": "2026-11-07T15:36:46.394",
+                        "speed": 0.3333324,
+                        "heartRate": 173,
+                    },
+                    "power": {
+                        "functionalThresholdPower": 387,
+                        "powerToWeight": 4.7,
+                    },
+                },
+                "goals": [],
+            }
+
+        if name == "list_activities":
+            start = int(args.get("start", 0))
+            items = self.activities_pages.get(start, [])
+            return {"count": len(items), "activities": items}
+
+        if name == "get_activity_details":
+            act_id = int(args["activity_id"])
+            if act_id in self.activity_details_by_id:
+                return self.activity_details_by_id[act_id]
+            return {
+                "activity_id": act_id,
+                "summary": {"activityId": act_id},
+                "splits": {"lapDTOs": []},
+                "exercise_sets": {"exerciseSets": []},
+            }
+
+        if name == "get_body_and_hydration":
+            start_date = str(args.get("start_date", ""))
+            year = start_date[:4]
+            entries = self.weigh_ins_by_year.get(year, [])
+            return {
+                "start_date": start_date,
+                "end_date": args.get("end_date"),
+                "body_composition": {"dateWeightList": entries},
+                "weigh_ins": {"dailyWeightSummaries": []},
+                "hydration": {"valueInML": 2100},
+                "blood_pressure": {"measurementSummaries": []},
+            }
+
+        target_date = str(args.get("date") or self.today.isoformat())
+        if target_date in self.rate_limit_on_dates:
+            raise sync.RateLimitError("429 Too Many Requests")
+
+        if name == "get_auto_detected_activities":
+            events = [dict(e) for e in self.auto_events_by_date.get(target_date, [])]
+            if args.get("enrich"):
+                for e in events:
+                    e.setdefault("avg_hr", 104)
+                    e.setdefault("max_hr", 122)
+                    e.setdefault("body_battery_diff", -4)
+                    e["hr_enriched"] = True
+            return {
+                "date": target_date,
+                "events": events,
+            }
+
+        if name == "get_daily_health":
+            return {
+                "date": target_date,
+                "summary": {
+                    "totalSteps": 9500,
+                    "dailyStepGoal": 10000,
+                    "totalDistanceMeters": 7650,
+                    "floorsAscended": 12.0,
+                    "totalKilocalories": 2450.0,
+                    "activeKilocalories": 620.0,
+                    "bmrKilocalories": 1830.0,
+                    "moderateIntensityMinutes": 25,
+                    "vigorousIntensityMinutes": 35,
+                    "restingHeartRate": 54,
+                    "minHeartRate": 50,
+                    "maxHeartRate": 172,
+                    "lastSevenDaysAvgRestingHeartRate": 55,
+                    "averageStressLevel": 26,
+                    "maxStressLevel": 82,
+                    "restStressDuration": 36000,
+                    "lowStressDuration": 18000,
+                    "mediumStressDuration": 3600,
+                    "highStressDuration": 900,
+                    "bodyBatteryHighestValue": 88,
+                    "bodyBatteryLowestValue": 22,
+                    "bodyBatteryChargedValue": 64,
+                    "bodyBatteryDrainedValue": 55,
+                    "bodyBatteryAtWakeTime": 85,
+                    "bodyBatteryDuringSleep": 60,
+                    "avgWakingRespirationValue": 14.2,
+                },
+                "heart_rate": {"restingHeartRate": 54},
+                "stress": {"avgStressLevel": 26},
+                "body_battery": [{"charged": 64, "drained": 55}],
+                "spo2": {"averageSpO2": 97.5, "lowestSpo2": 93.0},
+                "respiration": {"avgWakingRespirationValue": 14.2, "avgSleepRespirationValue": 13.8},
+                "auto_detected_events": self.auto_events_by_date.get(target_date, []),
+            }
+
+        if name == "get_sleep_and_hrv":
+            return {
+                "date": target_date,
+                "sleep": {
+                    "dailySleepDTO": {
+                        "sleepTimeSeconds": 27000,
+                        "deepSleepSeconds": 4500,
+                        "lightSleepSeconds": 17100,
+                        "remSleepSeconds": 5400,
+                        "awakeSleepSeconds": 600,
+                        "avgHeartRate": 56.0,
+                        "avgSleepStress": 14.5,
+                        "sleepScores": {
+                            "overall": {"value": 82, "qualifierKey": "GOOD"}
+                        },
+                        "sleepNeed": {"actual": 480},
+                    }
+                },
+                "hrv": {
+                    "hrvSummary": {
+                        "lastNightAvg": 58,
+                        "weeklyAvg": 55,
+                        "lastNight5MinHigh": 82,
+                        "status": "BALANCED",
+                        "baseline": {"balancedLow": 45, "balancedUpper": 68},
+                    }
+                },
+            }
+
+        if name == "get_training_metrics":
+            return {
+                "date": target_date,
+                "training_readiness": [
+                    {
+                        "inputContext": "BEFORE_SLEEP",
+                        "score": 50,
+                        "level": "MODERATE",
+                    },
+                    {
+                        "inputContext": "AFTER_WAKEUP_RESET",
+                        "score": 84,
+                        "level": "HIGH",
+                        "recoveryTime": 6,
+                        "acuteLoad": 140,
+                    },
+                ],
+                "training_status": {
+                    "mostRecentVO2Max": {
+                        "generic": {"vo2MaxPreciseValue": 49.4, "vo2MaxValue": 49.0}
+                    },
+                    "mostRecentTrainingLoadBalance": {
+                        "metricsTrainingLoadBalanceDTOMap": {
+                            "111": {
+                                "primaryTrainingDevice": True,
+                                "trainingBalanceFeedbackPhrase": "BALANCED",
+                            }
+                        }
+                    },
+                    "mostRecentTrainingStatus": {
+                        "latestTrainingStatusData": {
+                            "111": {
+                                "primaryTrainingDevice": True,
+                                "trainingStatusFeedbackPhrase": "PRODUCTIVE",
+                                "acuteTrainingLoadDTO": {
+                                    "dailyTrainingLoadAcute": 180,
+                                    "dailyTrainingLoadChronic": 160,
+                                    "dailyAcuteChronicWorkloadRatio": 1.12,
+                                    "acwrStatus": "OPTIMAL",
+                                },
+                            }
+                        }
+                    },
+                },
+                "max_metrics": [],
+                "race_predictions": {
+                    "time5K": 1320,
+                    "time10K": 2820,
+                    "timeHalfMarathon": 6420,
+                    "timeMarathon": 14400,
+                },
+                "endurance_score": {"overallScore": 5900},
+                "hill_score": {"unavailable": "not supported"},
+            }
+
+        raise AssertionError(f"Unexpected tool call: {name}")
+
+
+def _make_activity(
+    act_id: int,
+    start_local: str,
+    act_type: str = "running",
+    name: str = "Morning Run",
+    duration_s: float = 3000.0,
+) -> dict[str, Any]:
+    return {
+        "activityId": act_id,
+        "activityName": name,
+        "startTimeLocal": start_local,
+        "activityType": {"typeKey": act_type},
+        "distance": 10000.0 if act_type == "running" else 0.0,
+        "duration": duration_s,
+        "elapsedDuration": duration_s,
+        "movingDuration": duration_s - 50.0,
+        "averageSpeed": 3.333 if act_type == "running" else 0.0,
+        "calories": 650.0,
+        "averageHR": 152.0,
+        "maxHR": 176.0,
+        "elevationGain": 85.0,
+        "aerobicTrainingEffect": 3.6,
+        "anaerobicTrainingEffect": 0.9,
+        "activityTrainingLoad": 125.5,
+        "trainingEffectLabel": "AEROBIC_BASE",
+        "vO2MaxValue": 49.0,
+        "steps": 9800,
+        "moderateIntensityMinutes": 10,
+        "vigorousIntensityMinutes": 40,
+        "differenceBodyBattery": -18,
+        "hrTimeInZone_1": 120.0,
+        "hrTimeInZone_2": 1200.0,
+        "hrTimeInZone_3": 1400.0,
+        "hrTimeInZone_4": 280.0,
+        "hrTimeInZone_5": 0.0,
+        "summarizedExerciseSets": (
+            [
+                {"category": "PUSH_UP", "sets": 3, "reps": 20},
+                {"category": "PULL_UP", "sets": 3, "reps": 10},
+            ]
+            if act_type == "strength_training"
+            else None
+        ),
+    }
+
+
+def test_incremental_daily_sync_skips_finalized_and_backfills_auto_events(
+    tmp_path: Path,
+) -> None:
+    today = datetime.date(2026, 12, 5)
+    raw_dir = tmp_path / "raw"
+    raw_dir.mkdir(parents=True)
+    client = FakeMcpClient(
+        today=today,
+        auto_events_by_date={
+            "2026-11-30": [
+                {
+                    "calendarDate": "2026-11-30",
+                    "activityType": "walking",
+                    "duration": 22,
+                    "startTimestampLocal": "2026-11-30T12:00:00.0",
+                    "endTimestampLocal": "2026-11-30T12:22:00.0",
+                }
+            ]
+        },
+    )
+
+    dates = [today - datetime.timedelta(days=i) for i in range(6)]
+    first = asyncio.run(
+        sync.sync_daily_records(
+            client,
+            raw_dir,
+            today=today,
+            dates=dates,
+            refresh_days=3,
+            delay=0.0,
+            force=False,
+        )
+    )
+    assert first == {
+        "fetched": 6,
+        "backfilled_events": 0,
+        "skipped": 0,
+        "rate_limited": False,
+    }
+
+    # Simulate an older cached finalized file from before Move IQ enrichment existed
+    old_path = raw_dir / "daily" / "2026-11-30.json"
+    old_rec = json.loads(old_path.read_text(encoding="utf-8"))
+    del old_rec["daily_health"]["auto_detected_events"]
+    old_path.write_text(json.dumps(old_rec), encoding="utf-8")
+
+    # Also simulate a finalized cached day that has Move IQ events WITHOUT hr_enriched
+    old2_path = raw_dir / "daily" / "2026-12-01.json"
+    old2_rec = json.loads(old2_path.read_text(encoding="utf-8"))
+    old2_rec["daily_health"]["auto_detected_events"] = [
+        {
+            "calendarDate": "2026-12-01",
+            "activityType": "walking",
+            "duration": 15,
+            "startTimestampLocal": "2026-12-01T10:00:00.0",
+            "endTimestampLocal": "2026-12-01T10:15:00.0",
+        }
+    ]
+    old2_path.write_text(json.dumps(old2_rec), encoding="utf-8")
+
+    # Second run backfills Move IQ + enrichment for 2026-11-30 and 2026-12-01, skips 2026-12-02, refreshes recent 3
+    client.calls.clear()
+    second = asyncio.run(
+        sync.sync_daily_records(
+            client,
+            raw_dir,
+            today=today,
+            dates=dates,
+            refresh_days=3,
+            delay=0.0,
+            force=False,
+        )
+    )
+    assert second == {
+        "fetched": 3,
+        "backfilled_events": 2,
+        "skipped": 1,
+        "rate_limited": False,
+    }
+    auto_calls = [c for c in client.calls if c[0] == "get_auto_detected_activities"]
+    assert len(auto_calls) == 2
+    assert {c[1]["date"] for c in auto_calls} == {"2026-11-30", "2026-12-01"}
+    assert all(c[1].get("enrich") is True for c in auto_calls)
+
+    # Third run skips all 3 finalized days cleanly
+    third = asyncio.run(
+        sync.sync_daily_records(
+            client,
+            raw_dir,
+            today=today,
+            dates=dates,
+            refresh_days=3,
+            delay=0.0,
+            force=False,
+        )
+    )
+    assert third["skipped"] == 3
+    assert third["backfilled_events"] == 0
+
+
+def test_activities_full_then_incremental_early_stop(tmp_path: Path) -> None:
+    today = datetime.date(2026, 12, 5)
+    raw_dir = tmp_path / "raw"
+    raw_dir.mkdir(parents=True)
+
+    page0 = [_make_activity(1000 + i, "2026-10-01 08:00:00") for i in range(100)]
+    page1 = [_make_activity(2000, "2026-09-15 08:00:00")]
+    client = FakeMcpClient(
+        today=today,
+        activities_pages={0: page0, 100: page1},
+    )
+
+    count1 = asyncio.run(
+        sync.sync_activities(client, raw_dir, full=False, delay=0.0, today=today)
+    )
+    assert count1 == 101
+    list_calls = [c for c in client.calls if c[0] == "list_activities"]
+    assert [c[1]["start"] for c in list_calls] == [0, 100]
+
+    client.calls.clear()
+    count2 = asyncio.run(
+        sync.sync_activities(client, raw_dir, full=False, delay=0.0, today=today)
+    )
+    assert count2 == 100
+    list_calls2 = [c for c in client.calls if c[0] == "list_activities"]
+    assert [c[1]["start"] for c in list_calls2] == [0]
+
+
+def test_body_composition_yearly_chunking_dedup_and_kg_conversion(
+    tmp_path: Path,
+) -> None:
+    today = datetime.date(2026, 12, 5)
+    raw_dir = tmp_path / "raw"
+    raw_dir.mkdir(parents=True)
+
+    client = FakeMcpClient(
+        today=today,
+        weigh_ins_by_year={
+            "2026": [
+                {
+                    "samplePk": 101,
+                    "calendarDate": "2026-12-02",
+                    "timestampGMT": 1796187443000,
+                    "weight": 82419.0,
+                    "bmi": 26.0,
+                    "bodyFat": 24.4,
+                    "bodyWater": 55.2,
+                    "muscleMass": 33369,
+                    "boneMass": 4929,
+                    "sourceType": "INDEX_SCALE",
+                }
+            ],
+            "2020": [
+                {
+                    "samplePk": 55,
+                    "calendarDate": "2020-01-08",
+                    "timestampGMT": 1578470000000,
+                    "weight": 80000.0,
+                    "bmi": 25.2,
+                    "bodyFat": 22.0,
+                    "bodyWater": 56.0,
+                    "muscleMass": 34000,
+                    "boneMass": 5000,
+                    "sourceType": "INDEX_SCALE",
+                },
+                {
+                    "samplePk": 55,
+                    "calendarDate": "2020-01-08",
+                    "timestampGMT": 1578470000000,
+                    "weight": 80000.0,
+                    "bmi": 25.2,
+                    "bodyFat": 22.0,
+                    "bodyWater": 56.0,
+                    "muscleMass": 34000,
+                    "boneMass": 5000,
+                    "sourceType": "INDEX_SCALE",
+                },
+            ],
+        },
+    )
+
+    asyncio.run(
+        sync.sync_body_composition(client, raw_dir, full=False, delay=0.0, today=today)
+    )
+    body_calls = [c for c in client.calls if c[0] == "get_body_and_hydration"]
+    assert len(body_calls) == (today.year - sync.BODY_HISTORY_START_YEAR + 1)
+
+    summary = sync.generate_exports(tmp_path, skip_charts=True)
+    assert summary["body_count"] == 2
+
+    with (tmp_path / "latest" / "body_composition.csv").open(encoding="utf-8") as fh:
+        rows = list(csv.DictReader(fh))
+    assert len(rows) == 2
+    assert rows[0]["date"] == "2020-01-08"
+    assert rows[0]["weight_kg"] == "80.0"
+    assert rows[1]["date"] == "2026-12-02"
+    assert rows[1]["weight_kg"] == "82.42"
+    assert rows[1]["muscle_mass_kg"] == "33.37"
+    assert rows[1]["bone_mass_kg"] == "4.93"
+
+
+def test_full_pipeline_move_iq_dedup_splits_sets_weekly_db_charts_and_context(
+    tmp_path: Path,
+) -> None:
+    today = datetime.date(2026, 12, 5)
+    raw_dir = tmp_path / "raw"
+    raw_dir.mkdir(parents=True)
+
+    # Pre-populate profile_context.md with user notes + comments
+    (tmp_path / "profile_context.md").write_text(
+        "# Athlete Profile & Context\n"
+        "<!-- hidden comment -->\n"
+        "## Goals\n"
+        "Run 10K under 48 minutes.\n",
+        encoding="utf-8",
+    )
+
+    client = FakeMcpClient(
+        today=today,
+        activities_pages={
+            0: [
+                _make_activity(1, "2026-12-04 07:30:00", "running", "Sofia Base", duration_s=3600.0),
+                _make_activity(2, "2026-11-27 14:49:41", "strength_training", "Strength", duration_s=611.0),
+            ]
+        },
+        activity_details_by_id={
+            1: {
+                "activity_id": 1,
+                "summary": {"activityId": 1, "startTimeLocal": "2026-12-04 07:30:00"},
+                "splits": {
+                    "lapDTOs": [
+                        {"lapIndex": 1, "distance": 1000.0, "duration": 300.0, "movingDuration": 300.0, "averageSpeed": 3.33, "averageHR": 140.0, "averageRunCadence": 170.0, "strideLength": 105.0, "verticalOscillation": 8.5, "groundContactTime": 260.0},
+                        {"lapIndex": 2, "distance": 1000.0, "duration": 300.0, "movingDuration": 300.0, "averageSpeed": 3.33, "averageHR": 140.0},
+                        {"lapIndex": 3, "distance": 1000.0, "duration": 300.0, "movingDuration": 300.0, "averageSpeed": 3.33, "averageHR": 154.0},
+                        {"lapIndex": 4, "distance": 1000.0, "duration": 300.0, "movingDuration": 300.0, "averageSpeed": 3.33, "averageHR": 154.0},
+                    ]
+                },
+                "exercise_sets": {"exerciseSets": []},
+            },
+            2: {
+                "activity_id": 2,
+                "summary": {"activityId": 2, "startTimeLocal": "2026-11-27 14:49:41"},
+                "splits": {"lapDTOs": []},
+                "exercise_sets": {
+                    "exerciseSets": [
+                        {
+                            "setType": "ACTIVE",
+                            "duration": 42.5,
+                            "repetitionCount": 12,
+                            "weight": 20000.0,
+                            "startTime": "2026-11-27T12:49:41.0",
+                            "exercises": [
+                                {"category": "UNKNOWN", "name": None, "probability": 25.0},
+                                {"category": "PULL_UP", "name": "WIDE_GRIP", "probability": 75.0},
+                            ],
+                        }
+                    ]
+                },
+            },
+        },
+        auto_events_by_date={
+            "2026-12-04": [
+                # Overlaps recorded run 07:30-08:30 -> must be excluded
+                {
+                    "calendarDate": "2026-12-04",
+                    "activityType": "running",
+                    "duration": 55,
+                    "startTimestampLocal": "2026-12-04T07:32:00.0",
+                    "endTimestampLocal": "2026-12-04T08:27:00.0",
+                    "moderateIntensityMinutes": 5,
+                    "vigorousIntensityMinutes": 50,
+                },
+                # Separate unrecorded afternoon walk -> must be kept
+                {
+                    "calendarDate": "2026-12-04",
+                    "activityType": "walking",
+                    "duration": 32,
+                    "startTimestampLocal": "2026-12-04T16:00:00.0",
+                    "endTimestampLocal": "2026-12-04T16:32:00.0",
+                    "moderateIntensityMinutes": 10,
+                    "vigorousIntensityMinutes": 2,
+                    "avg_hr": 106,
+                    "max_hr": 124,
+                    "body_battery_diff": -4,
+                    "hr_enriched": True,
+                },
+            ],
+            "2026-12-05": [
+                {
+                    "calendarDate": "2026-12-05",
+                    "activityType": "fitness_equipment",
+                    "activitySubType": "elliptical",
+                    "duration": 25,
+                    "startTimestampLocal": "2026-12-05T08:00:00.0",
+                    "endTimestampLocal": "2026-12-05T08:25:00.0",
+                    "moderateIntensityMinutes": 4,
+                    "vigorousIntensityMinutes": 18,
+                    "avg_hr": 128,
+                    "max_hr": 149,
+                    "body_battery_diff": -7,
+                    "hr_enriched": True,
+                }
+            ],
+        },
+        weigh_ins_by_year={
+            "2026": [
+                {
+                    "samplePk": 900,
+                    "calendarDate": "2026-12-02",
+                    "timestampGMT": 1796187443000,
+                    "weight": 82419.0,
+                    "bmi": 26.0,
+                    "bodyFat": 24.4,
+                    "muscleMass": 33369,
+                    "boneMass": 4929,
+                    "sourceType": "INDEX_SCALE",
+                },
+                {
+                    "samplePk": 899,
+                    "calendarDate": "2026-11-25",
+                    "timestampGMT": 1795582643000,
+                    "weight": 83000.0,
+                    "bmi": 26.2,
+                    "bodyFat": 24.9,
+                    "muscleMass": 33200,
+                    "boneMass": 4920,
+                    "sourceType": "INDEX_SCALE",
+                },
+            ]
+        },
+    )
+
+    asyncio.run(sync.sync_user_and_workouts(client, raw_dir, delay=0.0))
+    asyncio.run(sync.sync_records_and_gear(client, raw_dir))
+    asyncio.run(sync.sync_activities(client, raw_dir, full=True, delay=0.0, today=today))
+    asyncio.run(
+        sync.sync_activity_details(
+            client, raw_dir, detail_days=90, delay=0.0, force=False, today=today
+        )
+    )
+    asyncio.run(sync.sync_body_composition(client, raw_dir, full=True, delay=0.0, today=today))
+    asyncio.run(
+        sync.sync_daily_records(
+            client,
+            raw_dir,
+            today=today,
+            dates=[today, today - datetime.timedelta(days=1)],
+            refresh_days=3,
+            delay=0.0,
+            force=False,
+        )
+    )
+
+    rc = sync.main(["--data-dir", str(tmp_path), "--export-only"])
+    assert rc == 0
+
+    with (tmp_path / "latest" / "activities.csv").open(encoding="utf-8") as fh:
+        act_rows = list(csv.DictReader(fh))
+    assert len(act_rows) == 4  # 2 recorded + 2 unrecorded Move IQ (overlapping run excluded!)
+    by_id = {r["activity_id"]: r for r in act_rows}
+    assert by_id["1"]["source"] == "recorded"
+    assert by_id["1"]["aerobic_decoupling_pct"] == "9.1"
+    auto_types = {r["type"] for r in act_rows if r["source"] == "auto_detected"}
+    assert auto_types == {"walking", "elliptical"}
+    assert by_id["auto_20261205T080000_elliptical"]["avg_hr"] == "128"
+    assert by_id["auto_20261205T080000_elliptical"]["max_hr"] == "149"
+    assert by_id["auto_20261205T080000_elliptical"]["body_battery_diff"] == "-7"
+
+    with (tmp_path / "latest" / "move_iq_events.csv").open(encoding="utf-8") as fh:
+        miq_rows = list(csv.DictReader(fh))
+    assert len(miq_rows) == 3
+    assert sum(1 for r in miq_rows if r["overlaps_recorded"] == "1") == 1
+    assert sum(1 for r in miq_rows if r["overlaps_recorded"] == "0") == 2
+
+    with (tmp_path / "latest" / "daily_health.csv").open(encoding="utf-8") as fh:
+        daily_rows = list(csv.DictReader(fh))
+    assert daily_rows[-2]["date"] == "2026-12-04"
+    assert daily_rows[-2]["auto_activity_count"] == "1"
+    assert daily_rows[-2]["auto_activity_min"] == "32.0"
+    assert daily_rows[-1]["auto_activity_count"] == "1"
+    assert daily_rows[-1]["auto_activity_min"] == "25.0"
+
+    with (tmp_path / "latest" / "activity_splits.csv").open(encoding="utf-8") as fh:
+        splits = list(csv.DictReader(fh))
+    assert len(splits) == 4
+    assert splits[-1]["stride_length_cm"] == "105.0"
+
+    with (tmp_path / "latest" / "strength_sets.csv").open(encoding="utf-8") as fh:
+        sets = list(csv.DictReader(fh))
+    assert len(sets) == 1
+    assert sets[0]["category"] == "PULL_UP"
+    assert sets[0]["weight_kg"] == "20.0"
+
+    with (tmp_path / "latest" / "weekly_summary.csv").open(encoding="utf-8") as fh:
+        weekly = list(csv.DictReader(fh))
+    assert len(weekly) >= 2
+    assert weekly[-1]["weight_delta_kg"] == "-0.58"
+
+    brief = (tmp_path / "latest" / "health_brief.md").read_text(encoding="utf-8")
+    assert "Run 10K under 48 minutes." in brief
+    assert "hidden comment" not in brief
+    assert "Gear maintenance/replacement threshold: scott (BIKE) is at 90.0%" in brief
+    assert "## Recent 15 Recorded Workouts" in brief
+    assert "## Recent 15 Unrecorded Move IQ Activities" in brief
+    assert "128/149" in brief
+    assert "Unrecorded / Auto-Detected Move IQ" in brief
+    assert "5K Run | 23:00" in brief
+    assert "Pace `5:00/km` | HR 173 bpm | Running FTP 387 W" in brief
+
+    # Verify SQLite health.db is queryable via server.query_local_health_db
+    db_res = asyncio.run(
+        server.mcp.call_tool(
+            "query_local_health_db",
+            {
+                "sql": "SELECT source, COUNT(*) AS cnt FROM activities GROUP BY source ORDER BY source",
+                "data_dir": str(tmp_path),
+            },
+        )
+    )
+    assert db_res.structured_content["rows"] == [
+        {"source": "auto_detected", "cnt": 2},
+        {"source": "recorded", "cnt": 2},
+    ]
+
+    miq_db_res = asyncio.run(
+        server.mcp.call_tool(
+            "query_local_health_db",
+            {
+                "sql": "SELECT overlaps_recorded, COUNT(*) AS cnt FROM move_iq_events GROUP BY overlaps_recorded ORDER BY overlaps_recorded",
+                "data_dir": str(tmp_path),
+            },
+        )
+    )
+    assert miq_db_res.structured_content["rows"] == [
+        {"overlaps_recorded": 0, "cnt": 2},
+        {"overlaps_recorded": 1, "cnt": 1},
+    ]
+
+    # Verify PNG charts were generated
+    charts_dir = tmp_path / "latest" / "charts"
+    assert (charts_dir / "recovery_trends_90d.png").is_file()
+    assert (charts_dir / "training_load_90d.png").is_file()
+    assert (charts_dir / "body_composition_history.png").is_file()
+    # CLI report runner should also succeed
+    assert report.main(["--data-dir", str(tmp_path)]) == 0
+
+
+def test_rate_limit_gracefully_saves_partial_exports(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    today = datetime.date(2026, 12, 5)
+    client = FakeMcpClient(
+        today=today,
+        rate_limit_on_dates={"2026-12-04"},
+    )
+    monkeypatch.setattr(sync, "McpGarminClient", lambda **_: client)
+
+    args = sync.build_parser().parse_args(
+        ["--data-dir", str(tmp_path), "--days", "3", "--delay", "0", "--no-charts"]
+    )
+    monkeypatch.setattr(
+        sync,
+        "_build_date_list",
+        lambda **_: [
+            datetime.date(2026, 12, 5),
+            datetime.date(2026, 12, 4),
+            datetime.date(2026, 12, 3),
+        ],
+    )
+
+    rc = asyncio.run(sync.run_sync(args))
+    assert rc == 0
+    assert (tmp_path / "raw" / "daily" / "2026-12-05.json").is_file()
+    assert not (tmp_path / "raw" / "daily" / "2026-12-04.json").is_file()
+    assert (tmp_path / "latest" / "daily_health.csv").is_file()
+    assert (tmp_path / "latest" / "health_brief.md").is_file()
+    assert (tmp_path / "health.db").is_file()
+
+
+def test_gdrive_refresh_upsert_and_rclone(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    token_file = tmp_path / "tokens" / "gdrive_tokens.json"
+    gdrive._atomic_write_secret_json(
+        token_file,
+        {
+            "client_id": "cid",
+            "client_secret": "csec",
+            "access_token": "expired",
+            "refresh_token": "rtok",
+            "expires_at": 0,
+        },
+    )
+    assert stat.S_IMODE(token_file.stat().st_mode) == 0o600
+
+    local_dir = tmp_path / "latest"
+    (local_dir / "charts").mkdir(parents=True)
+    (local_dir / "health_brief.md").write_text("# Brief\n", encoding="utf-8")
+    (local_dir / "charts" / "recovery_trends_90d.png").write_bytes(b"\x89PNG\r\n")
+
+    requests_seen: list[tuple[str, str]] = []
+
+    class FakeResp:
+        def __init__(self, payload: dict[str, Any]) -> None:
+            self._data = json.dumps(payload).encode("utf-8")
+
+        def read(self) -> bytes:
+            return self._data
+
+        def __enter__(self) -> FakeResp:
+            return self
+
+        def __exit__(self, *_: Any) -> None:
+            return None
+
+    def fake_urlopen(req: Any, timeout: int = 60) -> FakeResp:
+        requests_seen.append((req.get_method(), req.full_url))
+        if "oauth2.googleapis.com/token" in req.full_url:
+            return FakeResp({"access_token": "fresh-tok", "expires_in": 3600})
+        if req.get_method() == "GET" and "q=" in req.full_url:
+            if "health_brief.md" in req.full_url:
+                return FakeResp({"files": [{"id": "existing-brief-id", "name": "health_brief.md"}]})
+            return FakeResp({"files": []})
+        if req.get_method() == "POST":
+            return FakeResp({"id": "created-id"})
+        if req.get_method() == "PATCH":
+            return FakeResp({"id": "existing-brief-id"})
+        raise AssertionError(f"Unexpected request: {req.get_method()} {req.full_url}")
+
+    monkeypatch.setattr(gdrive.urllib.request, "urlopen", fake_urlopen)
+    summary = gdrive.upload_dir_to_gdrive(
+        local_dir, folder_name="Garmin Health", token_file=token_file
+    )
+    assert summary == {
+        "folder_name": "Garmin Health",
+        "uploaded": 2,
+        "updated": 1,
+        "created": 1,
+    }
+    assert any(m == "PATCH" for m, _ in requests_seen)
+
+    # rclone missing raises clear RuntimeError
+    monkeypatch.setattr(gdrive.shutil, "which", lambda _name: None)
+    with pytest.raises(RuntimeError, match="rclone is not installed"):
+        gdrive.sync_dir_with_rclone(local_dir, "gdrive:GarminHealth")
+
+
+def test_mcp_client_backoff_retries_and_handshake(tmp_path: Path) -> None:
+    async def _handshake() -> dict[str, Any]:
+        async with sync.McpGarminClient(
+            token_dir=str(tmp_path / "tokens"),
+            backoff_seconds=(0, 0),
+        ) as client:
+            assert client._session is not None
+            listed = await client._session.list_tools()
+            return {"tools": {t.name for t in listed.tools}}
+
+    res = asyncio.run(_handshake())
+    assert "get_daily_health" in res["tools"]
+    assert "get_auto_detected_activities" in res["tools"]
+    assert "query_local_health_db" in res["tools"]
+
+    attempts = 0
+
+    async def _flaky_call(_name: str, _args: dict[str, Any]) -> dict[str, Any]:
+        nonlocal attempts
+        attempts += 1
+        if attempts < 3:
+            raise sync.RateLimitError("429 Too Many Requests")
+        return {"ok": True}
+
+    client = sync.McpGarminClient(backoff_seconds=(0, 0, 0))
+    client._call_once = _flaky_call  # type: ignore[method-assign]
+    out = asyncio.run(client.call_tool("get_daily_health", {}))
+    assert out == {"ok": True}
+    assert attempts == 3
+
+
+def test_promote_list_dry_run_and_confirm(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    latest_dir = tmp_path / "latest"
+    latest_dir.mkdir(parents=True)
+    today_str = datetime.date.today().isoformat()
+    old_str = (datetime.date.today() - datetime.timedelta(days=45)).isoformat()
+    with (latest_dir / "activities.csv").open("w", encoding="utf-8", newline="") as fh:
+        writer = csv.DictWriter(
+            fh,
+            fieldnames=[
+                "activity_id",
+                "source",
+                "date",
+                "start_time_local",
+                "name",
+                "type",
+                "duration_min",
+                "avg_hr",
+                "max_hr",
+                "body_battery_diff",
+            ],
+        )
+        writer.writeheader()
+        writer.writerow(
+            {
+                "activity_id": "rec_1",
+                "source": "recorded",
+                "date": today_str,
+                "start_time_local": f"{today_str} 07:00:00",
+                "name": "Run",
+                "type": "running",
+                "duration_min": "40.0",
+            }
+        )
+        writer.writerow(
+            {
+                "activity_id": f"auto_{today_str.replace('-', '')}T090000_elliptical",
+                "source": "auto_detected",
+                "date": today_str,
+                "start_time_local": f"{today_str} 09:00:00",
+                "name": "Auto-detected Elliptical",
+                "type": "elliptical",
+                "duration_min": "30.0",
+                "avg_hr": "132",
+                "max_hr": "151",
+                "body_battery_diff": "-6",
+            }
+        )
+        writer.writerow(
+            {
+                "activity_id": f"auto_{old_str.replace('-', '')}T100000_walking",
+                "source": "auto_detected",
+                "date": old_str,
+                "start_time_local": f"{old_str} 10:00:00",
+                "name": "Auto-detected Walking",
+                "type": "walking",
+                "duration_min": "10.0",
+            }
+        )
+
+    assert promote.main(["--data-dir", str(tmp_path), "--days", "30", "--min-minutes", "15"]) == 0
+    list_out = capsys.readouterr().out
+    assert "elliptical" in list_out
+    assert "walking" not in list_out
+
+    called: list[dict[str, Any]] = []
+
+    class FakePromoteClient:
+        def create_manual_activity(self, **kwargs: Any) -> dict[str, Any]:
+            called.append(kwargs)
+            return {"activityId": 999888}
+
+    monkeypatch.setattr(auth.session, "call", lambda fn: fn(FakePromoteClient()))
+
+    target_id = f"auto_{today_str.replace('-', '')}T090000_elliptical"
+    assert promote.main(["--data-dir", str(tmp_path), "--id", target_id]) == 0
+    dry_out = capsys.readouterr().out
+    assert "[DRY-RUN]" in dry_out
+    assert called == []
+
+    assert (
+        promote.main(
+            [
+                "--data-dir",
+                str(tmp_path),
+                "--id",
+                target_id,
+                "--type",
+                "cycling",
+                "--name",
+                "Forgotten Ride",
+                "--distance-km",
+                "12.5",
+                "--timezone",
+                "Europe/Sofia",
+                "--confirm",
+            ]
+        )
+        == 0
+    )
+    confirm_out = capsys.readouterr().out
+    assert "[OK] Created private Garmin activity (id=999888)" in confirm_out
+    assert len(called) == 1
+    assert called[0]["type_key"] == "cycling"
+    assert called[0]["distance_km"] == 12.5
+    assert called[0]["duration_min"] == 30
+    assert called[0]["activity_name"] == "Forgotten Ride"
+    assert called[0]["time_zone"] == "Europe/Sofia"

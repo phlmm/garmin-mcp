@@ -17,7 +17,7 @@ from mcp.client.session import ClientSession
 from mcp.client.stdio import StdioServerParameters, stdio_client
 from mcp.server.mcpserver.exceptions import ToolError
 
-from garmin_mcp import auth, server
+from garmin_mcp import auth, db, server
 
 EXPECTED_TOOLS = {
     "get_user_and_devices",
@@ -30,6 +30,9 @@ EXPECTED_TOOLS = {
     "get_training_metrics",
     "get_body_and_hydration",
     "download_activity_file",
+    "get_auto_detected_activities",
+    "get_records_and_gear",
+    "query_local_health_db",
 }
 
 
@@ -108,10 +111,22 @@ class FakeDataGarmin:
         return {"calendarDate": cdate, "totalSteps": 10250}
 
     def get_heart_rates(self, cdate: str) -> dict[str, Any]:
-        return {"restingHeartRate": 48, "heartRateValues": [[1, 50], [2, 52]]}
+        t0 = int(datetime.datetime.fromisoformat(f"{cdate}T06:15:00+00:00").timestamp() * 1000)
+        return {
+            "restingHeartRate": 48,
+            "heartRateValues": [[t0 + 60_000, 102], [t0 + 180_000, 118]],
+        }
 
     def get_stress_data(self, cdate: str) -> dict[str, Any]:
-        return {"avgStressLevel": 24, "stressValuesArray": [[1, 20]]}
+        t0 = int(datetime.datetime.fromisoformat(f"{cdate}T06:15:00+00:00").timestamp() * 1000)
+        return {
+            "avgStressLevel": 24,
+            "stressValuesArray": [[t0, 20]],
+            "bodyBatteryValuesArray": [
+                [t0, "MEASURED", 72, 3.0],
+                [t0 + 600_000, "MEASURED", 69, 3.0],
+            ],
+        }
 
     def get_body_battery(self, startdate: str, enddate: str) -> list[dict[str, Any]]:
         return [{"charged": 60, "bodyBatteryValuesArray": [[1, 80]]}]
@@ -203,6 +218,34 @@ class FakeDataGarmin:
 
     def download_activity(self, activity_id: str, dl_fmt: Any) -> bytes:
         return self.download_payloads[dl_fmt]
+
+    def get_all_day_events(self, cdate: str) -> list[dict[str, Any]]:
+        return [
+            {
+                "calendarDate": cdate,
+                "activityType": "walking",
+                "duration": 18,
+                "startTimestampGMT": f"{cdate}T06:15:00.0",
+                "endTimestampGMT": f"{cdate}T06:33:00.0",
+                "startTimestampLocal": f"{cdate}T08:15:00.0",
+                "endTimestampLocal": f"{cdate}T08:33:00.0",
+            }
+        ]
+
+    def get_personal_record(self) -> list[dict[str, Any]]:
+        return [{"typeId": 3, "activityType": "running", "value": 1500.0, "activityName": "5K PR"}]
+
+    def get_personal_record_types(self) -> list[dict[str, Any]]:
+        return [{"id": 3, "key": "pr.label.5k.run"}]
+
+    def get_gear_list(self) -> list[dict[str, Any]]:
+        return [{"uuid": "gear-1", "gearType": "SHOES", "brand": "Asolo", "distanceUsedMeters": 100000.0}]
+
+    def get_lactate_threshold(self) -> dict[str, Any]:
+        return {"speed_and_heart_rate": {"speed": 0.333, "heartRate": 170}}
+
+    def get_goals(self) -> list[dict[str, Any]]:
+        return []
 
 
 def test_input_validators() -> None:
@@ -450,6 +493,61 @@ def test_all_mcp_tools_and_downloads(
                 {"activity_id": 12345, "fmt": "EXE", "output_dir": str(tmp_path)},
             )
         )
+
+    res_auto = asyncio.run(
+        server.mcp.call_tool(
+            "get_auto_detected_activities", {"date": "2026-12-04", "enrich": True}
+        )
+    )
+    assert res_auto.structured_content["events"][0]["activityType"] == "walking"
+    assert res_auto.structured_content["events"][0]["hr_enriched"] is True
+    assert res_auto.structured_content["events"][0]["avg_hr"] == 110
+    assert res_auto.structured_content["events"][0]["max_hr"] == 118
+    assert res_auto.structured_content["events"][0]["body_battery_diff"] == -3
+    assert res_health.structured_content["auto_detected_events"][0]["duration"] == 18
+    assert res_health.structured_content["auto_detected_events"][0]["avg_hr"] == 110
+
+    res_rec = asyncio.run(server.mcp.call_tool("get_records_and_gear", {}))
+    assert res_rec.structured_content["personal_records"][0]["typeId"] == 3
+    assert res_rec.structured_content["gear"][0]["brand"] == "Asolo"
+
+    db_dir = tmp_path / "db_test"
+    db.build_health_db(
+        db_dir,
+        {
+            "daily_health": (
+                ["date", "steps"],
+                [{"date": "2026-12-04", "steps": 9000}, {"date": "2026-12-05", "steps": 12000}],
+            )
+        },
+    )
+    res_sql = asyncio.run(
+        server.mcp.call_tool(
+            "query_local_health_db",
+            {
+                "sql": "SELECT date, steps FROM daily_health ORDER BY date DESC",
+                "max_rows": 1,
+                "data_dir": str(db_dir),
+            },
+        )
+    )
+    assert res_sql.structured_content["row_count"] == 1
+    assert res_sql.structured_content["truncated"] is True
+    assert res_sql.structured_content["rows"][0]["steps"] == 12000
+
+    for bad_sql in (
+        "DELETE FROM daily_health",
+        "SELECT 1; DROP TABLE daily_health",
+        "PRAGMA writable_schema = ON",
+        "SELECT * FROM daily_health WHERE date = 'x'; SELECT 1",
+    ):
+        with pytest.raises(ToolError):
+            asyncio.run(
+                server.mcp.call_tool(
+                    "query_local_health_db",
+                    {"sql": bad_sql, "data_dir": str(db_dir)},
+                )
+            )
 
 
 def test_stdio_subprocess_handshake(tmp_path: Path) -> None:
