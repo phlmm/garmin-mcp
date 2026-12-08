@@ -126,6 +126,148 @@ class FakeMcpClient:
                 "summary": {"activityId": act_id},
                 "splits": {"lapDTOs": []},
                 "exercise_sets": {"exerciseSets": []},
+                "weather": None,
+            }
+
+        if name == "get_athlete_profile":
+            target_d = str(args.get("date") or self.today.isoformat())
+            return {
+                "date": target_d,
+                "personal_info": {
+                    "userInfo": {"age": 39, "genderType": "MALE"},
+                    "biometricProfile": {"height": 178.0},
+                },
+                "user_settings": {"measurementSystem": "metric"},
+                "heart_rate_zones": [
+                    {
+                        "sport": "DEFAULT",
+                        "trainingMethod": "HR_MAX",
+                        "maxHeartRateUsed": 195,
+                        "lactateThresholdHeartRateUsed": 173,
+                        "zone1Floor": 96,
+                        "zone2Floor": 115,
+                        "zone3Floor": 137,
+                        "zone4Floor": 156,
+                        "zone5Floor": 176,
+                    }
+                ],
+                "power_zones": [
+                    {
+                        "sport": "CYCLING",
+                        "functionalThresholdPower": 211.0,
+                        "zone1Floor": 0.0,
+                        "zone2Floor": 116.0,
+                        "zone3Floor": 158.0,
+                        "zone4Floor": 190.0,
+                        "zone5Floor": 222.0,
+                        "zone6Floor": 253.0,
+                        "zone7Floor": 317.0,
+                    }
+                ],
+                "cycling_ftp": {"functionalThresholdPower": 211, "isStale": True},
+                "fitness_age": {
+                    "chronologicalAge": 39,
+                    "fitnessAge": 37.2,
+                    "achievableFitnessAge": 33.6,
+                    "components": {
+                        "bodyFat": {"value": 24.4, "targetValue": 17.0},
+                        "vigorousDaysAvg": {"value": 1.8, "targetValue": 3},
+                    },
+                },
+                "fitness_age_weekly": [
+                    {"calendarDate": "2026-11-24", "values": {"fitnessAge": 37.2, "rhr": 60.0, "bodyFat": 24.4, "vigorousDaysAvg": 1.8}}
+                ],
+                "lifetime_totals": {
+                    "totalDistance": 39177603,
+                    "totalSteps": 42753228,
+                    "totalActiveDays": 3078,
+                    "totalGoalsMetInDays": 1641,
+                },
+                "user_statistics": {},
+                "effective_goals": [{"goalType": "INTENSITY_MINUTES", "goalValue": 150.0}],
+                "fastest_splits_running": [
+                    {"distance": 1000, "activityId": 1, "activityDate": "2026-12-04", "time": 271.85}
+                ],
+                "courses": [
+                    {
+                        "courseId": 10,
+                        "courseName": "Vitosha Loop",
+                        "activityType": {"typeKey": "trail_running"},
+                        "distanceMeters": 12500.0,
+                        "elevationGainMeters": 600,
+                        "elevationLossMeters": 600,
+                        "createDate": "2025-06-01",
+                    }
+                ],
+                "earned_badges": [
+                    {
+                        "badgeId": 1822,
+                        "badgeKey": "sleep_30_days",
+                        "badgeName": "Sleep Savant",
+                        "badgeCategoryId": 7,
+                        "badgeDifficultyId": 1,
+                        "badgePoints": 2,
+                        "badgeStartDate": "2026-11-01T00:00:00.0",
+                        "badgeEarnedNumber": 1,
+                    }
+                ],
+                "race_predictions_monthly": [
+                    {
+                        "calendarDate": "2026-11-30",
+                        "time5K": 1469,
+                        "time10K": 3179,
+                        "timeHalfMarathon": 7259,
+                        "timeMarathon": 16406,
+                    }
+                ],
+                "endurance_score_weekly": {
+                    "groupMap": {
+                        "2026-11-24": {"groupAverage": 5600, "groupMax": 5700}
+                    }
+                },
+            }
+
+        if name == "get_historical_wellness_range":
+            start_d = str(args["start_date"])
+            return {
+                "start_date": start_d,
+                "end_date": str(args["end_date"]),
+                "daily_steps": [
+                    {"calendarDate": start_d, "totalSteps": 8400, "stepGoal": 10000, "totalDistance": 6700}
+                ],
+                "rhr_daily": [{"calendarDate": start_d, "value": 58.0}],
+                "sleep_daily": [
+                    {
+                        "calendarDate": start_d,
+                        "values": {
+                            "totalSleepTimeInSeconds": 25200,
+                            "deepTime": 4200,
+                            "lightTime": 16200,
+                            "remTime": 4800,
+                            "awakeTime": 300,
+                            "sleepScore": 79,
+                            "sleepScoreQuality": "GOOD",
+                            "avgHeartRate": 57.0,
+                            "sleepNeed": 480,
+                        },
+                    }
+                ],
+                "hrv_range": {
+                    "hrvSummaries": [
+                        {
+                            "calendarDate": start_d,
+                            "lastNightAvg": 52,
+                            "weeklyAvg": 50,
+                            "status": "BALANCED",
+                            "baseline": {"balancedLow": 42, "balancedUpper": 65},
+                        }
+                    ]
+                },
+                "training_readiness_range": [
+                    {"calendarDate": start_d, "inputContext": "AFTER_WAKEUP_RESET", "score": 81, "level": "HIGH"}
+                ],
+                "hill_score_range": {"hillScoreDTOList": []},
+                "vo2_max_range": [{"generic": {"calendarDate": start_d, "vo2MaxPreciseValue": 48.5}}],
             }
 
         if name == "get_body_and_hydration":
@@ -538,7 +680,7 @@ def test_full_pipeline_move_iq_dedup_splits_sets_weekly_db_charts_and_context(
     raw_dir = tmp_path / "raw"
     raw_dir.mkdir(parents=True)
 
-    # Pre-populate profile_context.md with user notes + comments
+    # Pre-populate profile_context.md and AGENTS.md to test embedding and latest/ mirroring
     (tmp_path / "profile_context.md").write_text(
         "# Athlete Profile & Context\n"
         "<!-- hidden comment -->\n"
@@ -546,6 +688,7 @@ def test_full_pipeline_move_iq_dedup_splits_sets_weekly_db_charts_and_context(
         "Run 10K under 48 minutes.\n",
         encoding="utf-8",
     )
+    (tmp_path / "AGENTS.md").write_text("# Test Health Analysis Guide\n", encoding="utf-8")
 
     client = FakeMcpClient(
         today=today,
@@ -568,6 +711,12 @@ def test_full_pipeline_move_iq_dedup_splits_sets_weekly_db_charts_and_context(
                     ]
                 },
                 "exercise_sets": {"exerciseSets": []},
+                "weather": {
+                    "temp": 50.0,
+                    "apparentTemp": 48.2,
+                    "relativeHumidity": 72,
+                    "weatherTypeDTO": {"desc": "Mostly Cloudy"},
+                },
             },
             2: {
                 "activity_id": 2,
@@ -664,6 +813,7 @@ def test_full_pipeline_move_iq_dedup_splits_sets_weekly_db_charts_and_context(
 
     asyncio.run(sync.sync_user_and_workouts(client, raw_dir, delay=0.0))
     asyncio.run(sync.sync_records_and_gear(client, raw_dir))
+    asyncio.run(sync.sync_athlete_profile(client, raw_dir, today=today))
     asyncio.run(sync.sync_activities(client, raw_dir, full=True, delay=0.0, today=today))
     asyncio.run(
         sync.sync_activity_details(
@@ -671,6 +821,17 @@ def test_full_pipeline_move_iq_dedup_splits_sets_weekly_db_charts_and_context(
         )
     )
     asyncio.run(sync.sync_body_composition(client, raw_dir, full=True, delay=0.0, today=today))
+    hist_res = asyncio.run(
+        sync.sync_historical_wellness(
+            client,
+            raw_dir,
+            full_history=False,
+            refresh_days=3,
+            delay=0.0,
+            today=today,
+        )
+    )
+    assert hist_res["fetched"] >= 1
     asyncio.run(
         sync.sync_daily_records(
             client,
@@ -692,6 +853,10 @@ def test_full_pipeline_move_iq_dedup_splits_sets_weekly_db_charts_and_context(
     by_id = {r["activity_id"]: r for r in act_rows}
     assert by_id["1"]["source"] == "recorded"
     assert by_id["1"]["aerobic_decoupling_pct"] == "9.1"
+    assert by_id["1"]["weather_temp_c"] == "10.0"
+    assert by_id["1"]["weather_feels_like_c"] == "9.0"
+    assert by_id["1"]["weather_humidity_pct"] == "72"
+    assert by_id["1"]["weather_desc"] == "Mostly Cloudy"
     auto_types = {r["type"] for r in act_rows if r["source"] == "auto_detected"}
     assert auto_types == {"walking", "elliptical"}
     assert by_id["auto_20261205T080000_elliptical"]["avg_hr"] == "128"
@@ -706,11 +871,24 @@ def test_full_pipeline_move_iq_dedup_splits_sets_weekly_db_charts_and_context(
 
     with (tmp_path / "latest" / "daily_health.csv").open(encoding="utf-8") as fh:
         daily_rows = list(csv.DictReader(fh))
+    assert len(daily_rows) >= 20  # Merged multi-year historical range + per-day records
+    assert daily_rows[0]["date"] == "2017-01-01"
+    assert daily_rows[0]["steps"] == "8400"
     assert daily_rows[-2]["date"] == "2026-12-04"
     assert daily_rows[-2]["auto_activity_count"] == "1"
     assert daily_rows[-2]["auto_activity_min"] == "32.0"
     assert daily_rows[-1]["auto_activity_count"] == "1"
     assert daily_rows[-1]["auto_activity_min"] == "25.0"
+
+    with (tmp_path / "latest" / "fitness_benchmarks.csv").open(encoding="utf-8") as fh:
+        bench_rows = list(csv.DictReader(fh))
+    assert {r["category"] for r in bench_rows} == {
+        "fitness_age_weekly",
+        "race_predictions_monthly",
+        "endurance_score_weekly",
+        "fastest_splits_running",
+    }
+    assert (tmp_path / "latest" / "AGENTS.md").read_text(encoding="utf-8") == "# Test Health Analysis Guide\n"
 
     with (tmp_path / "latest" / "activity_splits.csv").open(encoding="utf-8") as fh:
         splits = list(csv.DictReader(fh))
@@ -738,6 +916,10 @@ def test_full_pipeline_move_iq_dedup_splits_sets_weekly_db_charts_and_context(
     assert "Unrecorded / Auto-Detected Move IQ" in brief
     assert "5K Run | 23:00" in brief
     assert "Pace `5:00/km` | HR 173 bpm | Running FTP 387 W" in brief
+    assert "## Athlete Biometrics, Zones & Lifetime Totals" in brief
+    assert "Fitness Age: **37.2**" in brief
+    assert "Vitosha Loop" in brief
+    assert "Sleep Savant" in brief
 
     # Verify SQLite health.db is queryable via server.query_local_health_db
     db_res = asyncio.run(
@@ -768,11 +950,20 @@ def test_full_pipeline_move_iq_dedup_splits_sets_weekly_db_charts_and_context(
         {"overlaps_recorded": 1, "cnt": 1},
     ]
 
+    badges_res = asyncio.run(
+        server.mcp.call_tool(
+            "query_local_health_db",
+            {"sql": "SELECT name, points FROM earned_badges", "data_dir": str(tmp_path)},
+        )
+    )
+    assert badges_res.structured_content["rows"] == [{"name": "Sleep Savant", "points": 2}]
+
     # Verify PNG charts were generated
     charts_dir = tmp_path / "latest" / "charts"
     assert (charts_dir / "recovery_trends_90d.png").is_file()
     assert (charts_dir / "training_load_90d.png").is_file()
     assert (charts_dir / "body_composition_history.png").is_file()
+    assert (charts_dir / "long_term_wellness_history.png").is_file()
     # CLI report runner should also succeed
     assert report.main(["--data-dir", str(tmp_path)]) == 0
 

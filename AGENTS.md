@@ -4,7 +4,7 @@
 This repository provides the `garmin-connect` MCP server and a local daily sync/export pipeline for Garmin Connect health, sleep, HRV, training load, Move IQ, activity splits, strength sets, and body composition data.
 
 ## Key Modules & Entrypoints
-- `src/garmin_mcp/server.py` (`garmin-mcp`): Stdio MCP server exposing 13 tools (`get_user_and_devices`, `get_daily_health`, `get_steps_range`, `get_sleep_and_hrv`, `list_activities`, `get_activity_details`, `list_workouts`, `get_training_metrics`, `get_body_and_hydration`, `download_activity_file`, `get_auto_detected_activities`, `get_records_and_gear`, `query_local_health_db`).
+- `src/garmin_mcp/server.py` (`garmin-mcp`): Stdio MCP server exposing 15 tools (`get_user_and_devices`, `get_daily_health`, `get_steps_range`, `get_sleep_and_hrv`, `list_activities`, `get_activity_details`, `list_workouts`, `get_training_metrics`, `get_body_and_hydration`, `download_activity_file`, `get_auto_detected_activities`, `get_records_and_gear`, `get_athlete_profile`, `get_historical_wellness_range`, `query_local_health_db`).
 - `src/garmin_mcp/auth.py` (`garmin-mcp-login`): Interactive Garmin OAuth + MFA token setup (`~/.config/garmin-mcp/tokens/garmin_tokens.json`, `0600`).
 - `src/garmin_mcp/sync.py` (`garmin-mcp-sync`): Resumable daily sync over MCP stdio into `~/garmin-health-data/`, building CSV exports, `health_brief.md`, `health.db`, and PNG trend charts.
 - `src/garmin_mcp/db.py`: Atomic builder for `~/garmin-health-data/health.db`.

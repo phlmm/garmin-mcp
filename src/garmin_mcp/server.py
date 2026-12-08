@@ -374,6 +374,7 @@ def get_activity_details(
                 ),
                 "hr_zones": _safe_section(client.get_activity_hr_in_timezones, act_id),
                 "exercise_sets": _safe_section(client.get_activity_exercise_sets, act_id),
+                "weather": _safe_section(client.get_activity_weather, act_id),
             }
             if include_timeseries:
                 payload["details"] = _safe_section(client.get_activity_details, act_id)
@@ -562,6 +563,94 @@ def get_records_and_gear() -> dict[str, Any]:
         }
 
     return _run_tool(lambda: session.call(_fetch))
+
+
+@mcp.tool()
+def get_athlete_profile(date: str | None = None) -> dict[str, Any]:
+    """Get biometrics, HR/power zones, Fitness Age, lifetime totals, goals, fastest splits, courses, and badges."""
+
+    def _run() -> dict[str, Any]:
+        target_date = _parse_date(date)
+        year_ago = (
+            datetime.date.fromisoformat(target_date) - datetime.timedelta(days=365)
+        ).isoformat()
+
+        def _fetch(client: Any) -> dict[str, Any]:
+            personal_info = _safe_section(client.get_personal_information)
+            if isinstance(personal_info, dict) and isinstance(
+                personal_info.get("userInfo"), dict
+            ):
+                personal_info = dict(personal_info)
+                user_info = dict(personal_info["userInfo"])
+                user_info.pop("email", None)
+                personal_info["userInfo"] = user_info
+
+            return {
+                "date": target_date,
+                "personal_info": personal_info,
+                "user_settings": _safe_section(client.get_userprofile_settings),
+                "heart_rate_zones": _safe_section(client.get_heart_rate_zones),
+                "power_zones": _safe_section(client.get_power_zones),
+                "cycling_ftp": _safe_section(client.get_cycling_ftp),
+                "fitness_age": _safe_section(client.get_fitnessage_data, target_date),
+                "fitness_age_weekly": _safe_section(
+                    client.get_fitness_age_weekly, target_date, 52
+                ),
+                "lifetime_totals": _safe_section(client.get_lifetime_totals),
+                "user_statistics": _safe_section(client.get_user_statistics),
+                "effective_goals": _safe_section(
+                    client.get_effective_goals, target_date
+                ),
+                "fastest_splits_running": _safe_section(
+                    client.get_fastest_splits, "2015-01-01", target_date, "running"
+                ),
+                "courses": _safe_section(client.get_courses),
+                "earned_badges": _safe_section(client.get_earned_badges),
+                "race_predictions_monthly": _safe_section(
+                    client.get_race_predictions, year_ago, target_date, "monthly"
+                ),
+                "endurance_score_weekly": _safe_section(
+                    client.get_endurance_score, year_ago, target_date, "weekly"
+                ),
+            }
+
+        return session.call(_fetch)
+
+    return _run_tool(_run)
+
+
+@mcp.tool()
+def get_historical_wellness_range(start_date: str, end_date: str) -> dict[str, Any]:
+    """Get multi-day daily steps, RHR, sleep, HRV, readiness, hill score, and VO2 max ranges (max 366 days)."""
+
+    def _run() -> dict[str, Any]:
+        start, end = _parse_date_range(start_date, end_date)
+        span_days = (
+            datetime.date.fromisoformat(end) - datetime.date.fromisoformat(start)
+        ).days
+        if span_days > 366:
+            raise ValueError("Date range must not exceed 366 days.")
+
+        def _fetch(client: Any) -> dict[str, Any]:
+            return {
+                "start_date": start,
+                "end_date": end,
+                "daily_steps": _safe_section(client.get_daily_steps, start, end),
+                "rhr_daily": _safe_section(client.get_rhr_daily, start, end),
+                "sleep_daily": _safe_section(client.get_sleep_daily, start, end),
+                "hrv_range": _safe_section(client.get_hrv_data_range, start, end),
+                "training_readiness_range": _safe_section(
+                    client.get_training_readiness_range, start, end
+                ),
+                "hill_score_range": _safe_section(client.get_hill_score, start, end),
+                "vo2_max_range": _safe_section(
+                    client.get_max_metrics_range, start, end, "daily"
+                ),
+            }
+
+        return session.call(_fetch)
+
+    return _run_tool(_run)
 
 
 def _validate_read_only_sql(sql: str) -> str:

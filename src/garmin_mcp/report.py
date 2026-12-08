@@ -417,6 +417,111 @@ def _plot_running_efficiency(
     return out_path
 
 
+def _plot_long_term_wellness(
+    weekly_rows: list[dict[str, str]], charts_dir: Path
+) -> Path | None:
+    parsed: list[tuple[datetime.date, dict[str, str]]] = []
+    for row in weekly_rows:
+        d = _to_date(row.get("week_start"))
+        if d is not None:
+            parsed.append((d, row))
+    if len(parsed) < 4:
+        return None
+
+    dates = [d for d, _ in parsed]
+    steps = [_to_float(r.get("avg_steps")) for _, r in parsed]
+    rhr = [_to_float(r.get("avg_resting_hr")) for _, r in parsed]
+    hrv = [_to_float(r.get("avg_hrv_ms")) for _, r in parsed]
+    sleep_h = [_to_float(r.get("avg_sleep_hours")) for _, r in parsed]
+    rec_hrs = [_to_float(r.get("recorded_hours")) for _, r in parsed]
+
+    if not any(v is not None for v in steps + rhr + sleep_h):
+        return None
+
+    fig, axes = plt.subplots(3, 1, figsize=(12, 9), sharex=True)
+
+    # Panel 1: Weekly Avg Steps
+    ax0 = axes[0]
+    step_pts = [(d, v) for d, v in zip(dates, steps) if v is not None]
+    if step_pts:
+        ax0.plot(
+            [p[0] for p in step_pts],
+            [p[1] for p in step_pts],
+            color="#2563eb",
+            linewidth=1.5,
+            label="Weekly Avg Steps",
+        )
+    ax0.set_ylabel("Steps / day")
+    ax0.set_title("Long-Term Weekly Wellness & Activity History")
+    ax0.legend(loc="upper left", fontsize=8)
+    _format_date_axis(ax0)
+
+    # Panel 2: Weekly Avg Resting HR + HRV
+    ax1 = axes[1]
+    rhr_pts = [(d, v) for d, v in zip(dates, rhr) if v is not None]
+    if rhr_pts:
+        ax1.plot(
+            [p[0] for p in rhr_pts],
+            [p[1] for p in rhr_pts],
+            color="#dc2626",
+            linewidth=1.5,
+            label="Weekly Avg RHR (bpm)",
+        )
+    ax1.set_ylabel("Resting HR (bpm)")
+    _format_date_axis(ax1)
+    hrv_pts = [(d, v) for d, v in zip(dates, hrv) if v is not None]
+    if hrv_pts:
+        ax1b = ax1.twinx()
+        ax1b.plot(
+            [p[0] for p in hrv_pts],
+            [p[1] for p in hrv_pts],
+            color="#059669",
+            linewidth=1.5,
+            label="Weekly Avg HRV (ms)",
+        )
+        ax1b.set_ylabel("HRV (ms)")
+        h1, l1 = ax1.get_legend_handles_labels()
+        h2, l2 = ax1b.get_legend_handles_labels()
+        ax1.legend(h1 + h2, l1 + l2, loc="upper left", fontsize=8)
+    else:
+        ax1.legend(loc="upper left", fontsize=8)
+
+    # Panel 3: Weekly Avg Sleep + Recorded Activity Hours
+    ax2 = axes[2]
+    sleep_pts = [(d, v) for d, v in zip(dates, sleep_h) if v is not None]
+    if sleep_pts:
+        ax2.plot(
+            [p[0] for p in sleep_pts],
+            [p[1] for p in sleep_pts],
+            color="#0284c7",
+            linewidth=1.5,
+            label="Weekly Avg Sleep (h)",
+        )
+    ax2.set_ylabel("Sleep (h)")
+    _format_date_axis(ax2)
+    rec_pts = [(d, v) for d, v in zip(dates, rec_hrs) if v is not None and v > 0]
+    if rec_pts:
+        ax2b = ax2.twinx()
+        ax2b.bar(
+            [p[0] for p in rec_pts],
+            [p[1] for p in rec_pts],
+            color="#f59e0b",
+            alpha=0.45,
+            width=5.0,
+            label="Recorded Workout Hours / wk",
+        )
+        ax2b.set_ylabel("Workout Hours / wk")
+        h1, l1 = ax2.get_legend_handles_labels()
+        h2, l2 = ax2b.get_legend_handles_labels()
+        ax2.legend(h1 + h2, l1 + l2, loc="upper left", fontsize=8)
+    else:
+        ax2.legend(loc="upper left", fontsize=8)
+
+    out_path = charts_dir / "long_term_wellness_history.png"
+    _save_fig_atomic(fig, out_path)
+    return out_path
+
+
 def generate_charts(data_dir: Path) -> list[Path]:
     """Generate PNG trend charts into data_dir/latest/charts from exported CSVs."""
     latest_dir = data_dir / "latest"
@@ -424,6 +529,7 @@ def generate_charts(data_dir: Path) -> list[Path]:
     daily_rows = _read_csv_rows(latest_dir / "daily_health.csv")
     activity_rows = _read_csv_rows(latest_dir / "activities.csv")
     body_rows = _read_csv_rows(latest_dir / "body_composition.csv")
+    weekly_rows = _read_csv_rows(latest_dir / "weekly_summary.csv")
 
     generated: list[Path] = []
     for builder in (
@@ -431,6 +537,7 @@ def generate_charts(data_dir: Path) -> list[Path]:
         lambda: _plot_training_load_90d(daily_rows, activity_rows, charts_dir),
         lambda: _plot_body_composition(body_rows, charts_dir),
         lambda: _plot_running_efficiency(activity_rows, charts_dir),
+        lambda: _plot_long_term_wellness(weekly_rows, charts_dir),
     ):
         path = builder()
         if path is not None:

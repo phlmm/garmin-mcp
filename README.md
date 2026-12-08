@@ -55,6 +55,8 @@ The tool writes tokens to `~/.config/garmin-mcp/tokens/garmin_tokens.json` with 
 | `download_activity_file` | Save an activity as FIT, ORIGINAL, GPX, TCX, CSV, or KML |
 | `get_auto_detected_activities` | Get Move IQ auto-detected activity events for a date |
 | `get_records_and_gear` | Get personal records, PR types, gear mileage, lactate threshold, and goals |
+| `get_athlete_profile` | Get biometrics, HR/power zones, Fitness Age, lifetime totals, goals, fastest splits, courses, and badges |
+| `get_historical_wellness_range` | Get multi-day daily steps, RHR, sleep, HRV, readiness, hill score, and VO2 max ranges (max 366d) |
 | `query_local_health_db` | Run read-only SQL queries against local `health.db` |
 
 ## Antigravity Configuration
@@ -97,18 +99,19 @@ Subsequent incremental runs refresh only the last `--refresh-days` (default `3`)
 
 | Path | Contents |
 | :--- | :--- |
-| `latest/health_brief.md` | Profile context, automated alerts, snapshot, rolling averages, body trend, 14d log, Move IQ summary, PRs, and gear |
-| `latest/daily_health.csv` | Flattened daily wellness, sleep, HRV, training metrics, and auto-detected Move IQ activity totals |
-| `latest/activities.csv` | Unified recorded + unrecorded Move IQ activities (`source` column), pace, load, aerobic decoupling %, and strength summary |
+| `latest/health_brief.md` | Profile context, automated alerts, snapshot, biometrics/zones, Fitness Age, lifetime totals, rolling averages, body trend, 14d log, Move IQ summary, PRs, benchmarks, courses, badges, and gear |
+| `latest/daily_health.csv` | Multi-year daily wellness, sleep, HRV, training metrics, and auto-detected Move IQ activity totals (2017-present) |
+| `latest/activities.csv` | Unified recorded + unrecorded Move IQ activities (`source` column), pace, load, aerobic decoupling %, weather (C), and strength summary |
 | `latest/move_iq_events.csv` | All raw Move IQ events (both unrecorded and overlapping with recorded workouts via `overlaps_recorded`), with enriched HR and Body Battery delta |
 | `latest/body_composition.csv` | All weigh-ins in kg, BMI, body fat %, body water %, muscle mass (kg), and bone mass (kg) |
 | `latest/weekly_summary.csv` | ISO-week rollups of wellness, sport mileage/hours, Move IQ volume, and weekly weight change |
+| `latest/fitness_benchmarks.csv` | 52-week Fitness Age, 12-month race predictions, 52-week endurance score, and fastest running splits |
 | `latest/activity_splits.csv` | Per-lap/km splits and running dynamics for recent workouts |
 | `latest/strength_sets.csv` | Set-by-set exercise classification, reps, and weights (kg) for strength sessions |
-| `latest/charts/*.png` | 90-day recovery, 90-day training load, body composition history, and running efficiency charts |
+| `latest/charts/*.png` | 90-day recovery, 90-day training load, body composition history, running efficiency, and long-term weekly wellness charts |
 | `health.db` | Local SQLite database queried read-only via `query_local_health_db` |
 | `profile_context.md` | Optional personal goals, injuries, and notes automatically embedded into `health_brief.md` |
-| `AGENTS.md` | Analysis instructions, schema reference, and Garmin caveats for AI agents |
+| `latest/AGENTS.md` | Analysis instructions, schema reference, and Garmin caveats mirrored for AI agents and Google Drive |
 
 ### Useful Commands & Sync Options
 
@@ -116,7 +119,7 @@ Subsequent incremental runs refresh only the last `--refresh-days` (default `3`)
 - `--detail-days N`: Fetch splits/strength sets for recorded workouts in the last `N` days (default `90`, `0` disables).
 - `--skip-auto-events` / `--no-charts`: Skip Move IQ backfill or PNG chart rendering.
 - `--start-date YYYY-MM-DD --end-date YYYY-MM-DD`: Backfill an older date range anytime.
-- `--full-activities` / `--full-body`: Force a full re-download of activity or weigh-in history.
+- `--full-activities` / `--full-body` / `--full-history`: Force a full re-download of activity, weigh-in, or multi-year historical wellness chunks.
 - `.venv/bin/garmin-mcp-report --data-dir ~/garmin-health-data`: Regenerate PNG charts only.
 - `.venv/bin/garmin-mcp-promote --data-dir ~/garmin-health-data`: List unrecorded Move IQ candidates (enriched locally with avg/max HR and Body Battery delta), or selectively push one forgotten workout to Garmin Connect with `--id <auto_id> --confirm` (dry-run by default).
 - `.venv/bin/garmin-mcp-gdrive-auth --client-secrets client_secret.json` + `--gdrive-folder "Garmin Health"` (or `--gdrive-remote gdrive:GarminHealth` with `rclone`): Automatically upload `latest/` exports to Google Drive after each sync.

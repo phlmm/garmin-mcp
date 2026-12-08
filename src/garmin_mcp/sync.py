@@ -28,6 +28,7 @@ DEFAULT_REFRESH_DAYS = 3
 DEFAULT_DETAIL_DAYS = 90
 DEFAULT_DELAY_SECONDS = 0.25
 BODY_HISTORY_START_YEAR = 2015
+HISTORICAL_START_YEAR = 2017
 RETRY_BACKOFF_SECONDS = (5, 15, 45)
 OVERLAP_MIN_SECONDS = 300.0
 OVERLAP_MIN_RATIO = 0.25
@@ -133,6 +134,10 @@ ACTIVITIES_COLUMNS = [
     "hr_z4_min",
     "hr_z5_min",
     "strength_summary",
+    "weather_temp_c",
+    "weather_feels_like_c",
+    "weather_humidity_pct",
+    "weather_desc",
 ]
 
 BODY_COMPOSITION_COLUMNS = [
@@ -254,6 +259,62 @@ MOVE_IQ_COLUMNS = [
     "body_battery_diff",
     "hr_samples",
     "overlaps_recorded",
+]
+
+FITNESS_BENCHMARKS_COLUMNS = [
+    "category",
+    "date",
+    "metric",
+    "value",
+    "secondary_value",
+    "unit",
+    "details",
+]
+
+HR_ZONES_COLUMNS = [
+    "sport",
+    "training_method",
+    "max_hr",
+    "lthr",
+    "resting_hr",
+    "z1_floor",
+    "z2_floor",
+    "z3_floor",
+    "z4_floor",
+    "z5_floor",
+]
+
+POWER_ZONES_COLUMNS = [
+    "sport",
+    "ftp_watts",
+    "z1_floor",
+    "z2_floor",
+    "z3_floor",
+    "z4_floor",
+    "z5_floor",
+    "z6_floor",
+    "z7_floor",
+]
+
+COURSES_COLUMNS = [
+    "course_id",
+    "name",
+    "activity_type",
+    "distance_km",
+    "elevation_gain_m",
+    "elevation_loss_m",
+    "created_date",
+]
+
+EARNED_BADGES_COLUMNS = [
+    "badge_id",
+    "badge_key",
+    "name",
+    "category_id",
+    "difficulty_id",
+    "points",
+    "earned_date",
+    "earned_count",
 ]
 
 PROFILE_CONTEXT_TEMPLATE = """# Athlete Profile & Context
@@ -862,6 +923,7 @@ def _compute_aerobic_decoupling(
 def _flatten_activity(
     activity: dict[str, Any],
     decoupling_by_id: dict[str, float] | None = None,
+    weather_by_id: dict[str, dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Flatten one Garmin recorded activity JSON object into an activities.csv row."""
     start_local = str(activity.get("startTimeLocal") or "")
@@ -881,10 +943,12 @@ def _flatten_activity(
         pace = _fmt_pace(speed_mps, dist_m, dur_s)
 
     act_id = activity.get("activityId")
-    decoupling = decoupling_by_id.get(str(act_id)) if decoupling_by_id and act_id is not None else None
+    aid_str = str(act_id) if act_id is not None else ""
+    decoupling = decoupling_by_id.get(aid_str) if decoupling_by_id and aid_str else None
+    w = (weather_by_id.get(aid_str) if weather_by_id and aid_str else None) or {}
 
     return {
-        "activity_id": str(act_id) if act_id is not None else "",
+        "activity_id": aid_str,
         "source": "recorded",
         "date": date_part,
         "start_time_local": start_local,
@@ -919,6 +983,10 @@ def _flatten_activity(
         "strength_summary": _format_strength_summary(
             activity.get("summarizedExerciseSets")
         ),
+        "weather_temp_c": w.get("temp_c"),
+        "weather_feels_like_c": w.get("feels_like_c"),
+        "weather_humidity_pct": w.get("humidity_pct"),
+        "weather_desc": w.get("desc") or "",
     }
 
 
@@ -1066,6 +1134,10 @@ def _extract_unrecorded_auto_events(
                     "hr_z4_min": None,
                     "hr_z5_min": None,
                     "strength_summary": "",
+                    "weather_temp_c": None,
+                    "weather_feels_like_c": None,
+                    "weather_humidity_pct": None,
+                    "weather_desc": "",
                 }
             )
             if date_str:
@@ -1113,11 +1185,16 @@ def _flatten_weigh_in(entry: dict[str, Any]) -> dict[str, Any]:
 def _flatten_activity_details(
     raw_dir: Path,
     raw_activities: list[dict[str, Any]],
-) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, float]]:
-    """Flatten cached activity_details/*.json into splits, strength_sets, and decoupling map."""
+) -> tuple[
+    list[dict[str, Any]],
+    list[dict[str, Any]],
+    dict[str, float],
+    dict[str, dict[str, Any]],
+]:
+    """Flatten cached activity_details/*.json into splits, strength_sets, decoupling, and weather."""
     details_dir = raw_dir / "activity_details"
     if not details_dir.is_dir():
-        return [], [], {}
+        return [], [], {}, {}
 
     act_meta: dict[str, tuple[str, str, str, float | None]] = {}
     for act in raw_activities:
@@ -1141,6 +1218,7 @@ def _flatten_activity_details(
     split_rows: list[dict[str, Any]] = []
     strength_rows: list[dict[str, Any]] = []
     decoupling_by_id: dict[str, float] = {}
+    weather_by_id: dict[str, dict[str, Any]] = {}
 
     for path in sorted(details_dir.glob("*.json")):
         detail = _read_json(path)
@@ -1154,6 +1232,18 @@ def _flatten_activity_details(
             start_l = str(summary.get("startTimeLocal") or s_dto.get("startTimeLocal") or "")
             act_date = start_l[:10] if len(start_l) >= 10 else ""
             act_name = act_name or str(summary.get("activityName") or "")
+
+        weather = _as_dict(detail.get("weather"))
+        if weather:
+            temp_f = _num(weather.get("temp"))
+            feels_f = _num(weather.get("apparentTemp"))
+            w_type = _as_dict(weather.get("weatherTypeDTO"))
+            weather_by_id[aid_str] = {
+                "temp_c": round((temp_f - 32.0) * 5.0 / 9.0, 1) if temp_f is not None else None,
+                "feels_like_c": round((feels_f - 32.0) * 5.0 / 9.0, 1) if feels_f is not None else None,
+                "humidity_pct": _round_num(weather.get("relativeHumidity"), 0),
+                "desc": str(w_type.get("desc") or ""),
+            }
 
         splits = _as_dict(detail.get("splits"))
         laps = [lap for lap in _as_list(splits.get("lapDTOs")) if isinstance(lap, dict)]
@@ -1246,7 +1336,376 @@ def _flatten_activity_details(
         key=lambda r: (str(r.get("date") or ""), str(r.get("activity_id") or ""), -int(r.get("set_index") or 0)),
         reverse=True,
     )
-    return split_rows, strength_rows, decoupling_by_id
+    return split_rows, strength_rows, decoupling_by_id, weather_by_id
+
+
+def _build_historical_daily_rows(raw_dir: Path) -> dict[str, dict[str, Any]]:
+    """Merge multi-year historical wellness range chunks into daily_health-shaped rows by date."""
+    hist_dir = raw_dir / "historical_wellness"
+    if not hist_dir.is_dir():
+        return {}
+
+    by_date: dict[str, dict[str, Any]] = {}
+
+    def _row(d: str) -> dict[str, Any]:
+        if d not in by_date:
+            base = {col: None for col in DAILY_HEALTH_COLUMNS}
+            base["date"] = d
+            base["auto_activity_count"] = 0
+            base["auto_activity_min"] = 0.0
+            by_date[d] = base
+        return by_date[d]
+
+    for path in sorted(hist_dir.glob("*.json")):
+        chunk = _read_json(path)
+        if not isinstance(chunk, dict):
+            continue
+
+        for entry in _as_list(chunk.get("daily_steps")):
+            if not isinstance(entry, dict) or not entry.get("calendarDate"):
+                continue
+            r = _row(str(entry["calendarDate"]))
+            r["steps"] = _first_present(_round_num(entry.get("totalSteps"), 0), r["steps"])
+            r["step_goal"] = _first_present(_round_num(entry.get("stepGoal"), 0), r["step_goal"])
+            r["distance_km"] = _first_present(
+                _safe_div(entry.get("totalDistance"), 1000.0, 2), r["distance_km"]
+            )
+
+        for entry in _as_list(chunk.get("rhr_daily")):
+            if not isinstance(entry, dict) or not entry.get("calendarDate"):
+                continue
+            r = _row(str(entry["calendarDate"]))
+            vals = _as_dict(entry.get("values"))
+            rhr = _first_present(entry.get("value"), vals.get("restingHeartRate"))
+            r["resting_hr"] = _first_present(_round_num(rhr, 0), r["resting_hr"])
+
+        for entry in _as_list(chunk.get("sleep_daily")):
+            if not isinstance(entry, dict) or not entry.get("calendarDate"):
+                continue
+            r = _row(str(entry["calendarDate"]))
+            vals = _as_dict(entry.get("values"))
+            if not vals:
+                continue
+            r["sleep_hours"] = _first_present(
+                _safe_div(vals.get("totalSleepTimeInSeconds"), 3600.0, 2), r["sleep_hours"]
+            )
+            r["deep_min"] = _first_present(_safe_div(vals.get("deepTime"), 60.0, 1), r["deep_min"])
+            r["light_min"] = _first_present(_safe_div(vals.get("lightTime"), 60.0, 1), r["light_min"])
+            r["rem_min"] = _first_present(_safe_div(vals.get("remTime"), 60.0, 1), r["rem_min"])
+            r["awake_min"] = _first_present(_safe_div(vals.get("awakeTime"), 60.0, 1), r["awake_min"])
+            r["sleep_score"] = _first_present(_round_num(vals.get("sleepScore"), 0), r["sleep_score"])
+            r["sleep_qualifier"] = _first_present(vals.get("sleepScoreQuality"), r["sleep_qualifier"])
+            r["sleep_avg_hr"] = _first_present(_round_num(vals.get("avgHeartRate"), 0), r["sleep_avg_hr"])
+            r["sleep_need_min"] = _first_present(_round_num(vals.get("sleepNeed"), 0), r["sleep_need_min"])
+            r["body_battery_sleep_gain"] = _first_present(
+                _round_num(vals.get("bodyBatteryChange"), 0), r["body_battery_sleep_gain"]
+            )
+            r["resp_sleep_avg"] = _first_present(_round_num(vals.get("respiration"), 1), r["resp_sleep_avg"])
+            r["spo2_avg"] = _first_present(_round_num(vals.get("spO2"), 1), r["spo2_avg"])
+            r["resting_hr"] = _first_present(_round_num(vals.get("restingHeartRate"), 0), r["resting_hr"])
+            r["hrv_last_night_ms"] = _first_present(
+                _round_num(vals.get("avgOvernightHrv"), 0), r["hrv_last_night_ms"]
+            )
+            r["hrv_weekly_avg_ms"] = _first_present(
+                _round_num(vals.get("hrv7dAverage"), 0), r["hrv_weekly_avg_ms"]
+            )
+            r["hrv_status"] = _first_present(vals.get("hrvStatus"), r["hrv_status"])
+
+        hrv_root = _as_dict(chunk.get("hrv_range"))
+        for entry in _as_list(hrv_root.get("hrvSummaries")):
+            if not isinstance(entry, dict) or not entry.get("calendarDate"):
+                continue
+            r = _row(str(entry["calendarDate"]))
+            base = _as_dict(entry.get("baseline"))
+            r["hrv_last_night_ms"] = _first_present(
+                _round_num(entry.get("lastNightAvg"), 0), r["hrv_last_night_ms"]
+            )
+            r["hrv_weekly_avg_ms"] = _first_present(
+                _round_num(entry.get("weeklyAvg"), 0), r["hrv_weekly_avg_ms"]
+            )
+            r["hrv_5min_high_ms"] = _first_present(
+                _round_num(entry.get("lastNight5MinHigh"), 0), r["hrv_5min_high_ms"]
+            )
+            r["hrv_status"] = _first_present(entry.get("status"), r["hrv_status"])
+            r["hrv_baseline_low"] = _first_present(
+                _round_num(base.get("balancedLow"), 0), r["hrv_baseline_low"]
+            )
+            r["hrv_baseline_high"] = _first_present(
+                _round_num(base.get("balancedUpper"), 0), r["hrv_baseline_high"]
+            )
+
+        tr_by_date: dict[str, list[dict[str, Any]]] = {}
+        for entry in _as_list(chunk.get("training_readiness_range")):
+            if isinstance(entry, dict) and entry.get("calendarDate"):
+                tr_by_date.setdefault(str(entry["calendarDate"]), []).append(entry)
+        for d, entries in tr_by_date.items():
+            picked = _pick_training_readiness(entries)
+            r = _row(d)
+            r["training_readiness_score"] = _first_present(
+                _round_num(picked.get("score"), 0), r["training_readiness_score"]
+            )
+            r["training_readiness_level"] = _first_present(
+                picked.get("level"), r["training_readiness_level"]
+            )
+            r["recovery_time"] = _first_present(
+                _round_num(picked.get("recoveryTime"), 0), r["recovery_time"]
+            )
+            r["acute_load"] = _first_present(
+                _round_num(picked.get("acuteLoad"), 1), r["acute_load"]
+            )
+
+        hill_root = _as_dict(chunk.get("hill_score_range"))
+        for entry in _as_list(hill_root.get("hillScoreDTOList")):
+            if not isinstance(entry, dict) or not entry.get("calendarDate"):
+                continue
+            r = _row(str(entry["calendarDate"]))
+            r["hill_score"] = _first_present(_round_num(entry.get("overallScore"), 0), r["hill_score"])
+            r["vo2_max"] = _first_present(
+                _round_num(_first_present(entry.get("vo2MaxPreciseValue"), entry.get("vo2Max")), 1),
+                r["vo2_max"],
+            )
+
+        for entry in _as_list(chunk.get("vo2_max_range")):
+            if not isinstance(entry, dict):
+                continue
+            gen = _as_dict(entry.get("generic"))
+            cdate = gen.get("calendarDate")
+            if not cdate:
+                continue
+            r = _row(str(cdate))
+            r["vo2_max"] = _first_present(
+                _round_num(_first_present(gen.get("vo2MaxPreciseValue"), gen.get("vo2MaxValue")), 1),
+                r["vo2_max"],
+            )
+
+    return by_date
+
+
+def _merge_daily_rows(
+    hist_by_date: dict[str, dict[str, Any]],
+    per_day_rows: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Overlay detailed per-day rows onto historical range rows and sort ascending by date."""
+    per_day_map = {str(r["date"]): r for r in per_day_rows if r.get("date")}
+    merged: list[dict[str, Any]] = []
+    for d in sorted(set(hist_by_date) | set(per_day_map)):
+        base = dict(hist_by_date.get(d) or {col: None for col in DAILY_HEALTH_COLUMNS})
+        base["date"] = d
+        if d in per_day_map:
+            for k, v in per_day_map[d].items():
+                if v is not None and v != "":
+                    base[k] = v
+                elif k in {"auto_activity_count", "auto_activity_min"} and v is not None:
+                    base[k] = v
+        merged.append(base)
+    return merged
+
+
+def _flatten_athlete_profile(
+    athlete_payload: dict[str, Any],
+) -> tuple[
+    list[dict[str, Any]],
+    list[dict[str, Any]],
+    list[dict[str, Any]],
+    list[dict[str, Any]],
+    list[dict[str, Any]],
+    dict[str, Any],
+]:
+    """Flatten athlete_profile.json into benchmarks, zones, courses, badges, and summary."""
+    benchmarks: list[dict[str, Any]] = []
+    hr_zone_rows: list[dict[str, Any]] = []
+    power_zone_rows: list[dict[str, Any]] = []
+    course_rows: list[dict[str, Any]] = []
+    badge_rows: list[dict[str, Any]] = []
+
+    for item in _as_list(athlete_payload.get("fitness_age_weekly")):
+        if not isinstance(item, dict):
+            continue
+        vals = _as_dict(item.get("values"))
+        fa = _round_num(vals.get("fitnessAge"), 2)
+        if fa is None:
+            continue
+        bf = _round_num(vals.get("bodyFat"), 1)
+        vig_days = _round_num(vals.get("vigorousDaysAvg"), 1)
+        benchmarks.append(
+            {
+                "category": "fitness_age_weekly",
+                "date": str(item.get("calendarDate") or ""),
+                "metric": "fitness_age",
+                "value": fa,
+                "secondary_value": _round_num(vals.get("rhr"), 1),
+                "unit": "years",
+                "details": f"body_fat={_fmt_val(bf, '%')} vigorous_days={_fmt_val(vig_days)}",
+            }
+        )
+
+    for item in _as_list(athlete_payload.get("race_predictions_monthly")):
+        if not isinstance(item, dict):
+            continue
+        cdate = str(item.get("calendarDate") or "")
+        for metric_label, key in (
+            ("5K", "time5K"),
+            ("10K", "time10K"),
+            ("Half Marathon", "timeHalfMarathon"),
+            ("Marathon", "timeMarathon"),
+        ):
+            secs = _round_num(item.get(key), 0)
+            if secs is not None:
+                benchmarks.append(
+                    {
+                        "category": "race_predictions_monthly",
+                        "date": cdate,
+                        "metric": metric_label,
+                        "value": secs,
+                        "secondary_value": None,
+                        "unit": "sec",
+                        "details": _fmt_hms(secs),
+                    }
+                )
+
+    endurance_root = _as_dict(athlete_payload.get("endurance_score_weekly"))
+    for date_k, entry in sorted(_as_dict(endurance_root.get("groupMap")).items()):
+        if not isinstance(entry, dict):
+            continue
+        avg_sc = _round_num(entry.get("groupAverage"), 0)
+        max_sc = _round_num(entry.get("groupMax"), 0)
+        if avg_sc is not None:
+            benchmarks.append(
+                {
+                    "category": "endurance_score_weekly",
+                    "date": str(date_k),
+                    "metric": "endurance_score",
+                    "value": avg_sc,
+                    "secondary_value": max_sc,
+                    "unit": "score",
+                    "details": f"max={_fmt_val(max_sc)}",
+                }
+            )
+
+    split_labels = {1000: "1K", 1609: "1 Mile", 5000: "5K", 10000: "10K"}
+    for item in _as_list(athlete_payload.get("fastest_splits_running")):
+        if not isinstance(item, dict):
+            continue
+        dist_m = _round_num(item.get("distance"), 0)
+        secs = _round_num(item.get("time"), 2)
+        if dist_m is None or secs is None:
+            continue
+        dist_int = int(dist_m)
+        label = split_labels.get(dist_int, f"{dist_int}m")
+        pace = _fmt_pace(None, dist_int, secs)
+        benchmarks.append(
+            {
+                "category": "fastest_splits_running",
+                "date": str(item.get("activityDate") or ""),
+                "metric": label,
+                "value": secs,
+                "secondary_value": dist_int,
+                "unit": "sec",
+                "details": f"{_fmt_hms(secs)} ({pace}/km) activity={item.get('activityId') or '-'}",
+            }
+        )
+
+    for z in _as_list(athlete_payload.get("heart_rate_zones")):
+        if isinstance(z, dict):
+            hr_zone_rows.append(
+                {
+                    "sport": z.get("sport") or "DEFAULT",
+                    "training_method": z.get("trainingMethod") or "",
+                    "max_hr": _round_num(z.get("maxHeartRateUsed"), 0),
+                    "lthr": _round_num(z.get("lactateThresholdHeartRateUsed"), 0),
+                    "resting_hr": _round_num(z.get("restingHeartRateUsed"), 0),
+                    "z1_floor": _round_num(z.get("zone1Floor"), 0),
+                    "z2_floor": _round_num(z.get("zone2Floor"), 0),
+                    "z3_floor": _round_num(z.get("zone3Floor"), 0),
+                    "z4_floor": _round_num(z.get("zone4Floor"), 0),
+                    "z5_floor": _round_num(z.get("zone5Floor"), 0),
+                }
+            )
+
+    for p in _as_list(athlete_payload.get("power_zones")):
+        if isinstance(p, dict):
+            power_zone_rows.append(
+                {
+                    "sport": p.get("sport") or "",
+                    "ftp_watts": _round_num(p.get("functionalThresholdPower"), 0),
+                    "z1_floor": _round_num(p.get("zone1Floor"), 0),
+                    "z2_floor": _round_num(p.get("zone2Floor"), 0),
+                    "z3_floor": _round_num(p.get("zone3Floor"), 0),
+                    "z4_floor": _round_num(p.get("zone4Floor"), 0),
+                    "z5_floor": _round_num(p.get("zone5Floor"), 0),
+                    "z6_floor": _round_num(p.get("zone6Floor"), 0),
+                    "z7_floor": _round_num(p.get("zone7Floor"), 0),
+                }
+            )
+
+    for c in _as_list(athlete_payload.get("courses")):
+        if not isinstance(c, dict):
+            continue
+        act_type = _as_dict(c.get("activityType")).get("typeKey") or ""
+        created = str(_first_present(c.get("createDate"), c.get("updateDate"), ""))[:10]
+        course_rows.append(
+            {
+                "course_id": str(c.get("courseId") or ""),
+                "name": str(c.get("courseName") or ""),
+                "activity_type": str(act_type),
+                "distance_km": _safe_div(c.get("distanceMeters"), 1000.0, 2),
+                "elevation_gain_m": _round_num(c.get("elevationGainMeters"), 0),
+                "elevation_loss_m": _round_num(c.get("elevationLossMeters"), 0),
+                "created_date": created,
+            }
+        )
+
+    for b in _as_list(athlete_payload.get("earned_badges")):
+        if not isinstance(b, dict):
+            continue
+        earned_raw = str(
+            _first_present(b.get("badgeEarnedDate"), b.get("badgeStartDate"), b.get("earnedDate"), "")
+        )
+        badge_rows.append(
+            {
+                "badge_id": _round_num(b.get("badgeId"), 0),
+                "badge_key": str(b.get("badgeKey") or ""),
+                "name": str(b.get("badgeName") or ""),
+                "category_id": _round_num(b.get("badgeCategoryId"), 0),
+                "difficulty_id": _round_num(b.get("badgeDifficultyId"), 0),
+                "points": _round_num(b.get("badgePoints"), 0),
+                "earned_date": earned_raw[:10],
+                "earned_count": _round_num(
+                    _first_present(b.get("badgeEarnedNumber"), b.get("earnedNumber"), 1), 0
+                ),
+            }
+        )
+    badge_rows.sort(key=lambda r: (str(r.get("earned_date") or ""), int(r.get("badge_id") or 0)), reverse=True)
+
+    p_info = _as_dict(athlete_payload.get("personal_info"))
+    u_info = _as_dict(p_info.get("userInfo"))
+    bio = _as_dict(p_info.get("biometricProfile"))
+    fa = _as_dict(athlete_payload.get("fitness_age"))
+    lt = _as_dict(athlete_payload.get("lifetime_totals"))
+    goals = [g for g in _as_list(athlete_payload.get("effective_goals")) if isinstance(g, dict)]
+    cyc_ftp = _as_dict(athlete_payload.get("cycling_ftp"))
+
+    summary = {
+        "age": _round_num(u_info.get("age"), 0),
+        "gender": str(u_info.get("genderType") or ""),
+        "height_cm": _round_num(bio.get("height"), 1),
+        "cycling_ftp": _round_num(cyc_ftp.get("functionalThresholdPower"), 0),
+        "cycling_ftp_stale": cyc_ftp.get("isStale"),
+        "fitness_age": _round_num(fa.get("fitnessAge"), 1),
+        "chronological_age": _round_num(fa.get("chronologicalAge"), 0),
+        "achievable_fitness_age": _round_num(fa.get("achievableFitnessAge"), 1),
+        "fitness_age_components": _as_dict(fa.get("components")),
+        "lifetime_distance_km": _safe_div(lt.get("totalDistance"), 1000.0, 1),
+        "lifetime_steps": _round_num(lt.get("totalSteps"), 0),
+        "lifetime_active_days": _round_num(lt.get("totalActiveDays"), 0),
+        "lifetime_goals_met_days": _round_num(lt.get("totalGoalsMetInDays"), 0),
+        "effective_goals": goals,
+        "race_predictions_monthly": [
+            r for r in _as_list(athlete_payload.get("race_predictions_monthly")) if isinstance(r, dict)
+        ],
+    }
+
+    return benchmarks, hr_zone_rows, power_zone_rows, course_rows, badge_rows, summary
 
 
 PR_TIME_TYPES = frozenset({1, 2, 3, 4, 5, 6, 11})
@@ -1605,6 +2064,12 @@ def _build_health_brief(
     gear_rows: list[dict[str, Any]],
     lt_summary: dict[str, Any],
     alerts: list[str],
+    hr_zone_rows: list[dict[str, Any]] | None = None,
+    power_zone_rows: list[dict[str, Any]] | None = None,
+    course_rows: list[dict[str, Any]] | None = None,
+    badge_rows: list[dict[str, Any]] | None = None,
+    benchmark_rows: list[dict[str, Any]] | None = None,
+    profile_summary: dict[str, Any] | None = None,
 ) -> str:
     """Generate the compact Gemini-ready health_brief.md report (ASCII/no icons)."""
     now_str = datetime.datetime.now().astimezone().strftime("%Y-%m-%d %H:%M %Z")
@@ -1650,7 +2115,7 @@ def _build_health_brief(
         f"- Activities coverage: {act_range}",
         f"- Body composition coverage: {body_range}",
         "",
-        "Attach `daily_health.csv`, `activities.csv`, `body_composition.csv`, and `weekly_summary.csv` (plus `activity_splits.csv` / `strength_sets.csv` if analyzing workouts) alongside this file when uploading to gemini.google.com.",
+        "Attach `AGENTS.md`, `daily_health.csv`, `weekly_summary.csv`, `activities.csv`, `body_composition.csv`, and `fitness_benchmarks.csv` (plus `move_iq_events.csv`, `activity_splits.csv`, or `strength_sets.csv` as needed) alongside this file when uploading to gemini.google.com.",
         "",
     ]
 
@@ -1670,7 +2135,7 @@ def _build_health_brief(
     lines.append("")
     if daily_rows:
         latest_row = daily_rows[-1]
-        latest_raw = daily_records[-1]
+        latest_raw = daily_records[-1] if daily_records else {}
         tm = _as_dict(latest_raw.get("training_metrics"))
         race = _as_dict(tm.get("race_predictions"))
         lines.extend(
@@ -1941,6 +2406,146 @@ def _build_health_brief(
                 )
             lines.append("")
 
+    # Athlete Biometrics, Zones, Fitness Age & Lifetime Totals
+    p_sum = profile_summary or {}
+    hr_zones = hr_zone_rows or []
+    pow_zones = power_zone_rows or []
+    courses = course_rows or []
+    badges = badge_rows or []
+    benchmarks = benchmark_rows or []
+
+    if p_sum or hr_zones or pow_zones:
+        lines.append("## Athlete Biometrics, Zones & Lifetime Totals")
+        lines.append("")
+        bio_parts = []
+        if p_sum.get("age") is not None:
+            bio_parts.append(f"Age {p_sum['age']}")
+        if p_sum.get("gender"):
+            bio_parts.append(str(p_sum["gender"]))
+        if p_sum.get("height_cm") is not None:
+            bio_parts.append(f"Height {p_sum['height_cm']} cm")
+        if bio_parts:
+            lines.append(f"- Biometrics: {' | '.join(bio_parts)}")
+        if p_sum.get("fitness_age") is not None:
+            fa_line = (
+                f"- Fitness Age: **{p_sum['fitness_age']}** "
+                f"(chronological: {_fmt_val(p_sum.get('chronological_age'))}, "
+                f"achievable: {_fmt_val(p_sum.get('achievable_fitness_age'))})"
+            )
+            comps = _as_dict(p_sum.get("fitness_age_components"))
+            comp_notes: list[str] = []
+            for cname, clabel, unit in (
+                ("bodyFat", "body fat", "%"),
+                ("vigorousDaysAvg", "vigorous days/wk", ""),
+            ):
+                cobj = _as_dict(comps.get(cname))
+                if cobj.get("value") is not None and cobj.get("targetValue") is not None:
+                    comp_notes.append(
+                        f"{clabel} {round(float(cobj['value']), 1)}{unit} -> target {round(float(cobj['targetValue']), 1)}{unit}"
+                    )
+            if comp_notes:
+                fa_line += f" | Targets: {'; '.join(comp_notes)}"
+            lines.append(fa_line)
+        if p_sum.get("lifetime_distance_km") is not None or p_sum.get("lifetime_steps") is not None:
+            steps_val = p_sum.get("lifetime_steps")
+            steps_fmt = f"{int(steps_val):,}" if steps_val is not None else "-"
+            lines.append(
+                f"- Lifetime Totals: {_fmt_val(p_sum.get('lifetime_distance_km'), ' km')} | {steps_fmt} steps | {_fmt_val(p_sum.get('lifetime_active_days'))} active days | {_fmt_val(p_sum.get('lifetime_goals_met_days'))} step goals met"
+            )
+        goals = p_sum.get("effective_goals") or []
+        if goals:
+            goal_str = ", ".join(
+                f"{g.get('goalType')}: {g.get('goalValue')}" for g in goals if isinstance(g, dict)
+            )
+            if goal_str:
+                lines.append(f"- Active Goals: {goal_str}")
+        if p_sum.get("cycling_ftp") is not None:
+            stale_note = " (stale)" if p_sum.get("cycling_ftp_stale") else ""
+            lines.append(f"- Cycling FTP: {p_sum['cycling_ftp']} W{stale_note}")
+        lines.append("")
+
+        if hr_zones:
+            lines.append("### Heart Rate Zones")
+            lines.append("")
+            lines.append("| Sport | Method | Max HR | LTHR | Z1 | Z2 | Z3 | Z4 | Z5 |")
+            lines.append("| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |")
+            for z in hr_zones:
+                lines.append(
+                    f"| {z['sport']} | {z['training_method']} | {_fmt_val(z['max_hr'])} | {_fmt_val(z['lthr'])} | {_fmt_val(z['z1_floor'])} | {_fmt_val(z['z2_floor'])} | {_fmt_val(z['z3_floor'])} | {_fmt_val(z['z4_floor'])} | {_fmt_val(z['z5_floor'])} |"
+                )
+            lines.append("")
+
+        if pow_zones:
+            lines.append("### Power Zones")
+            lines.append("")
+            lines.append("| Sport | FTP (W) | Z1 | Z2 | Z3 | Z4 | Z5 | Z6 | Z7 |")
+            lines.append("| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |")
+            for p in pow_zones:
+                lines.append(
+                    f"| {p['sport']} | {_fmt_val(p['ftp_watts'])} | {_fmt_val(p['z1_floor'])} | {_fmt_val(p['z2_floor'])} | {_fmt_val(p['z3_floor'])} | {_fmt_val(p['z4_floor'])} | {_fmt_val(p['z5_floor'])} | {_fmt_val(p['z6_floor'])} | {_fmt_val(p['z7_floor'])} |"
+                )
+            lines.append("")
+
+    # Fastest Running Splits & Monthly Race Predictions
+    fastest_splits = [b for b in benchmarks if b.get("category") == "fastest_splits_running"]
+    monthly_preds = p_sum.get("race_predictions_monthly") or []
+    if fastest_splits or monthly_preds:
+        lines.append("## Benchmarks & Predictions Trend")
+        lines.append("")
+        if fastest_splits:
+            best_by_metric: dict[str, dict[str, Any]] = {}
+            for row in fastest_splits:
+                m = str(row.get("metric") or "")
+                cur = best_by_metric.get(m)
+                if cur is None or (_num(row.get("value")) or 1e9) < (_num(cur.get("value")) or 1e9):
+                    best_by_metric[m] = row
+            lines.append("### Fastest Recorded Running Splits")
+            lines.append("")
+            lines.append("| Distance | Best Time | Date | Details |")
+            lines.append("| :--- | ---: | :--- | :--- |")
+            for row in best_by_metric.values():
+                lines.append(
+                    f"| {row['metric']} | {_fmt_hms(row['value'])} | {row['date'] or '-'} | {row['details']} |"
+                )
+            lines.append("")
+        if monthly_preds:
+            lines.append("### Monthly Race Predictions (Recent Months)")
+            lines.append("")
+            lines.append("| Month | 5K | 10K | Half Marathon | Marathon |")
+            lines.append("| :--- | ---: | ---: | ---: | ---: |")
+            for rp in monthly_preds[-6:]:
+                lines.append(
+                    f"| {str(rp.get('calendarDate') or '')[:10]} | `{_fmt_hms(rp.get('time5K'))}` | `{_fmt_hms(rp.get('time10K'))}` | `{_fmt_hms(rp.get('timeHalfMarathon'))}` | `{_fmt_hms(rp.get('timeMarathon'))}` |"
+                )
+            lines.append("")
+
+    if courses:
+        lines.append("## Saved Courses")
+        lines.append("")
+        lines.append("| Name | Type | Distance (km) | Elev Gain (m) | Elev Loss (m) |")
+        lines.append("| :--- | :--- | ---: | ---: | ---: |")
+        for c in courses[:15]:
+            cname = str(c["name"]).replace("|", "/")
+            lines.append(
+                f"| {cname} | {c['activity_type']} | {_fmt_val(c['distance_km'])} | {_fmt_val(c['elevation_gain_m'])} | {_fmt_val(c['elevation_loss_m'])} |"
+            )
+        lines.append("")
+
+    if badges:
+        total_pts = sum(int(_num(b.get("points")) or 0) * int(_num(b.get("earned_count")) or 1) for b in badges)
+        lines.append("## Earned Badges Summary")
+        lines.append("")
+        lines.append(f"- Total distinct badges: {len(badges)} (earned points: {total_pts})")
+        lines.append("")
+        lines.append("| Date | Badge | Points | Count |")
+        lines.append("| :--- | :--- | ---: | ---: |")
+        for b in badges[:10]:
+            bname = str(b["name"]).replace("|", "/")
+            lines.append(
+                f"| {b['earned_date'] or '-'} | {bname} | {_fmt_val(b['points'])} | {_fmt_val(b['earned_count'])} |"
+            )
+        lines.append("")
+
     # Suggested Analysis Prompts for Gemini
     lines.extend(
         [
@@ -1967,6 +2572,7 @@ def generate_exports(data_dir: Path, skip_charts: bool = False) -> dict[str, Any
 
     user_data = _read_json(raw_dir / "user_and_devices.json", default={}) or {}
     records_payload = _read_json(raw_dir / "records_and_gear.json", default={}) or {}
+    athlete_payload = _read_json(raw_dir / "athlete_profile.json", default={}) or {}
 
     # Daily health raw records
     daily_dir = raw_dir / "daily"
@@ -1985,8 +2591,8 @@ def generate_exports(data_dir: Path, skip_charts: bool = False) -> dict[str, Any
         v for v in (acts_map.values() if isinstance(acts_map, dict) else []) if isinstance(v, dict)
     ]
 
-    # Activity splits, strength sets, and aerobic decoupling
-    split_rows, strength_rows, decoupling_by_id = _flatten_activity_details(
+    # Activity splits, strength sets, aerobic decoupling, and weather
+    split_rows, strength_rows, decoupling_by_id, weather_by_id = _flatten_activity_details(
         raw_dir, raw_activities
     )
     _atomic_write_csv(
@@ -2004,13 +2610,16 @@ def generate_exports(data_dir: Path, skip_charts: bool = False) -> dict[str, Any
         latest_dir / "move_iq_events.csv", MOVE_IQ_COLUMNS, all_move_iq_rows
     )
 
-    daily_rows = [
+    hist_by_date = _build_historical_daily_rows(raw_dir)
+    per_day_rows = [
         _flatten_daily_record(rec, auto_stats_by_date) for rec in daily_records
     ]
+    daily_rows = _merge_daily_rows(hist_by_date, per_day_rows)
     _atomic_write_csv(latest_dir / "daily_health.csv", DAILY_HEALTH_COLUMNS, daily_rows)
 
     recorded_rows = [
-        _flatten_activity(act, decoupling_by_id) for act in raw_activities
+        _flatten_activity(act, decoupling_by_id, weather_by_id)
+        for act in raw_activities
     ]
     activity_rows = recorded_rows + auto_rows
     activity_rows.sort(
@@ -2046,6 +2655,19 @@ def generate_exports(data_dir: Path, skip_charts: bool = False) -> dict[str, Any
         latest_dir / "weekly_summary.csv", WEEKLY_SUMMARY_COLUMNS, weekly_rows
     )
 
+    # Athlete profile benchmarks, zones, courses, badges
+    (
+        benchmark_rows,
+        hr_zone_rows,
+        power_zone_rows,
+        course_rows,
+        badge_rows,
+        profile_summary,
+    ) = _flatten_athlete_profile(athlete_payload)
+    _atomic_write_csv(
+        latest_dir / "fitness_benchmarks.csv", FITNESS_BENCHMARKS_COLUMNS, benchmark_rows
+    )
+
     # Personal records & gear
     pr_rows, gear_rows, lt_summary = _flatten_records_and_gear(records_payload)
     alerts = _compute_alerts(daily_rows, activity_rows, gear_rows)
@@ -2061,8 +2683,18 @@ def generate_exports(data_dir: Path, skip_charts: bool = False) -> dict[str, Any
         gear_rows=gear_rows,
         lt_summary=lt_summary,
         alerts=alerts,
+        hr_zone_rows=hr_zone_rows,
+        power_zone_rows=power_zone_rows,
+        course_rows=course_rows,
+        badge_rows=badge_rows,
+        benchmark_rows=benchmark_rows,
+        profile_summary=profile_summary,
     )
     _atomic_write_text(latest_dir / "health_brief.md", brief)
+
+    agents_src = data_dir / "AGENTS.md"
+    if agents_src.is_file():
+        _atomic_write_text(latest_dir / "AGENTS.md", agents_src.read_text(encoding="utf-8"))
 
     # Local SQLite DB
     build_health_db(
@@ -2075,8 +2707,13 @@ def generate_exports(data_dir: Path, skip_charts: bool = False) -> dict[str, Any
             "weekly_summary": (WEEKLY_SUMMARY_COLUMNS, weekly_rows),
             "activity_splits": (ACTIVITY_SPLITS_COLUMNS, split_rows),
             "strength_sets": (STRENGTH_SETS_COLUMNS, strength_rows),
+            "fitness_benchmarks": (FITNESS_BENCHMARKS_COLUMNS, benchmark_rows),
             "personal_records": (PERSONAL_RECORD_COLUMNS, pr_rows),
             "gear": (GEAR_COLUMNS, gear_rows),
+            "hr_zones": (HR_ZONES_COLUMNS, hr_zone_rows),
+            "power_zones": (POWER_ZONES_COLUMNS, power_zone_rows),
+            "courses": (COURSES_COLUMNS, course_rows),
+            "earned_badges": (EARNED_BADGES_COLUMNS, badge_rows),
         },
     )
 
@@ -2086,6 +2723,7 @@ def generate_exports(data_dir: Path, skip_charts: bool = False) -> dict[str, Any
 
     return {
         "daily_count": len(daily_rows),
+        "historical_daily_count": len(hist_by_date),
         "daily_start": daily_rows[0]["date"] if daily_rows else None,
         "daily_end": daily_rows[-1]["date"] if daily_rows else None,
         "activity_count": len(activity_rows),
@@ -2094,6 +2732,7 @@ def generate_exports(data_dir: Path, skip_charts: bool = False) -> dict[str, Any
         "move_iq_total_count": len(all_move_iq_rows),
         "split_count": len(split_rows),
         "strength_set_count": len(strength_rows),
+        "benchmark_count": len(benchmark_rows),
         "weekly_count": len(weekly_rows),
         "body_count": len(body_rows),
         "chart_count": len(chart_paths),
@@ -2128,6 +2767,90 @@ async def sync_records_and_gear(
     """Refresh personal records, gear mileage, lactate threshold, and goals."""
     payload = await client.call_tool("get_records_and_gear")
     _atomic_write_json(raw_dir / "records_and_gear.json", payload)
+
+
+async def sync_athlete_profile(
+    client: McpGarminClient, raw_dir: Path, today: datetime.date
+) -> None:
+    """Refresh biometrics, HR/power zones, Fitness Age, lifetime totals, courses, and badges."""
+    payload = await client.call_tool("get_athlete_profile", {"date": today.isoformat()})
+    _atomic_write_json(raw_dir / "athlete_profile.json", payload)
+
+
+async def sync_historical_wellness(
+    client: McpGarminClient,
+    raw_dir: Path,
+    full_history: bool,
+    refresh_days: int,
+    delay: float,
+    today: datetime.date,
+    force: bool = False,
+) -> dict[str, int]:
+    """Sync half-year historical wellness chunks (2017..present) and cache finalized chunks."""
+    hist_dir = raw_dir / "historical_wellness"
+    hist_dir.mkdir(parents=True, exist_ok=True)
+    today_str = today.isoformat()
+    finalize_cutoff = (today - datetime.timedelta(days=refresh_days)).isoformat()
+    now_utc = datetime.datetime.now(datetime.timezone.utc)
+
+    chunks: list[tuple[str, str, str]] = []
+    for year in range(today.year, HISTORICAL_START_YEAR - 1, -1):
+        for half, (s_suffix, e_suffix) in (
+            ("H2", ("07-01", "12-31")),
+            ("H1", ("01-01", "06-30")),
+        ):
+            start_str = f"{year}-{s_suffix}"
+            if start_str > today_str:
+                continue
+            end_str = min(f"{year}-{e_suffix}", today_str)
+            chunks.append((f"{year}_{half}", start_str, end_str))
+
+    fetched = 0
+    skipped = 0
+    for name, start_str, end_str in chunks:
+        chunk_path = hist_dir / f"{name}.json"
+        cached = _read_json(chunk_path)
+        is_finalized_period = end_str < finalize_cutoff
+
+        if not force and not full_history and isinstance(cached, dict):
+            if cached.get("finalized") is True and is_finalized_period:
+                skipped += 1
+                continue
+            fetched_at_str = str(cached.get("fetched_at") or "")
+            if fetched_at_str:
+                try:
+                    fetched_dt = datetime.datetime.strptime(
+                        fetched_at_str, "%Y-%m-%dT%H:%M:%SZ"
+                    ).replace(tzinfo=datetime.timezone.utc)
+                    if (now_utc - fetched_dt).days < 7:
+                        skipped += 1
+                        continue
+                except ValueError:
+                    pass
+
+        if fetched > 0 and delay > 0:
+            await asyncio.sleep(delay)
+        try:
+            payload = await client.call_tool(
+                "get_historical_wellness_range",
+                {"start_date": start_str, "end_date": end_str},
+            )
+        except RateLimitError as exc:
+            logger.warning(
+                "Rate limited fetching historical wellness chunk %s (%s). Stopping early.",
+                name,
+                exc,
+            )
+            break
+
+        payload["fetched_at"] = now_utc.strftime("%Y-%m-%dT%H:%M:%SZ")
+        payload["finalized"] = is_finalized_period
+        _atomic_write_json(chunk_path, payload)
+        fetched += 1
+        if fetched % 4 == 0:
+            logger.info("Historical wellness sync progress: fetched=%d (at %s)", fetched, name)
+
+    return {"fetched": fetched, "skipped": skipped}
 
 
 async def sync_activities(
@@ -2225,7 +2948,9 @@ async def sync_activity_details(
     for _, act_id in candidates:
         detail_path = details_dir / f"{act_id}.json"
         if detail_path.is_file() and not force:
-            continue
+            cached_detail = _read_json(detail_path)
+            if isinstance(cached_detail, dict) and "weather" in cached_detail:
+                continue
         if fetched > 0 and delay > 0:
             await asyncio.sleep(delay)
         try:
@@ -2539,12 +3264,14 @@ async def run_sync(args: argparse.Namespace) -> int:
     activities_fetched = 0
     details_fetched = 0
     body_merged = 0
+    hist_stats = {"fetched": 0, "skipped": 0}
     fatal_rate_limit = False
 
     async with McpGarminClient(token_dir=args.token_dir) as client:
         try:
             await sync_user_and_workouts(client, raw_dir, delay=args.delay)
             await sync_records_and_gear(client, raw_dir)
+            await sync_athlete_profile(client, raw_dir, today=today)
             activities_fetched = await sync_activities(
                 client,
                 raw_dir,
@@ -2566,6 +3293,15 @@ async def run_sync(args: argparse.Namespace) -> int:
                 full=args.full_body,
                 delay=args.delay,
                 today=today,
+            )
+            hist_stats = await sync_historical_wellness(
+                client,
+                raw_dir,
+                full_history=args.full_history,
+                refresh_days=args.refresh_days,
+                delay=args.delay,
+                today=today,
+                force=args.force,
             )
             daily_stats = await sync_daily_records(
                 client,
@@ -2603,6 +3339,8 @@ async def run_sync(args: argparse.Namespace) -> int:
             "activities_processed": activities_fetched,
             "activity_details_fetched": details_fetched,
             "weigh_ins_processed": body_merged,
+            "historical_chunks_fetched": hist_stats["fetched"],
+            "historical_chunks_skipped": hist_stats["skipped"],
             "daily_fetched": daily_stats["fetched"],
             "auto_events_backfilled": daily_stats["backfilled_events"],
             "daily_skipped": daily_stats["skipped"],
@@ -2617,12 +3355,14 @@ async def run_sync(args: argparse.Namespace) -> int:
 
     print(
         f"[OK] Sync complete in {data_dir / 'latest'}: "
-        f"daily={export_summary['daily_count']} (fetched={daily_stats['fetched']}, "
-        f"auto_backfilled={daily_stats['backfilled_events']}, skipped={daily_stats['skipped']}), "
+        f"daily={export_summary['daily_count']} (hist_chunks={hist_stats['fetched']}, "
+        f"fetched={daily_stats['fetched']}, auto_backfilled={daily_stats['backfilled_events']}, "
+        f"skipped={daily_stats['skipped']}), "
         f"recorded={export_summary['recorded_activity_count']}, "
         f"auto_detected={export_summary['auto_activity_count']}, "
         f"splits={export_summary['split_count']}, "
         f"sets={export_summary['strength_set_count']}, "
+        f"benchmarks={export_summary['benchmark_count']}, "
         f"weigh_ins={export_summary['body_count']}, "
         f"charts={export_summary['chart_count']}"
     )
@@ -2676,6 +3416,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--full-body",
         action="store_true",
         help="Re-fetch full body composition history in yearly chunks.",
+    )
+    parser.add_argument(
+        "--full-history",
+        action="store_true",
+        help="Re-fetch all multi-year historical wellness range chunks (2017-present).",
     )
     parser.add_argument(
         "--delay",

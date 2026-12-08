@@ -32,6 +32,8 @@ EXPECTED_TOOLS = {
     "download_activity_file",
     "get_auto_detected_activities",
     "get_records_and_gear",
+    "get_athlete_profile",
+    "get_historical_wellness_range",
     "query_local_health_db",
 }
 
@@ -246,6 +248,75 @@ class FakeDataGarmin:
 
     def get_goals(self) -> list[dict[str, Any]]:
         return []
+
+    def get_activity_weather(self, activity_id: str) -> dict[str, Any]:
+        return {
+            "temp": 50,
+            "apparentTemp": 48,
+            "relativeHumidity": 70,
+            "weatherTypeDTO": {"desc": "Clear"},
+        }
+
+    def get_personal_information(self) -> dict[str, Any]:
+        return {
+            "userInfo": {
+                "age": 39,
+                "genderType": "MALE",
+                "email": "private@example.com",
+            },
+            "biometricProfile": {"height": 178.0},
+        }
+
+    def get_userprofile_settings(self) -> dict[str, Any]:
+        return {"measurementSystem": "metric"}
+
+    def get_heart_rate_zones(self) -> list[dict[str, Any]]:
+        return [{"sport": "DEFAULT", "trainingMethod": "HR_MAX", "maxHeartRateUsed": 195, "zone1Floor": 96}]
+
+    def get_power_zones(self) -> list[dict[str, Any]]:
+        return [{"sport": "CYCLING", "functionalThresholdPower": 211.0, "zone1Floor": 0.0}]
+
+    def get_cycling_ftp(self) -> dict[str, Any]:
+        return {"functionalThresholdPower": 211, "isStale": True}
+
+    def get_fitnessage_data(self, cdate: str) -> dict[str, Any]:
+        return {"chronologicalAge": 39, "fitnessAge": 36.5, "achievableFitnessAge": 33.5}
+
+    def get_fitness_age_weekly(self, cdate: str, weeks: int = 52) -> list[dict[str, Any]]:
+        return [{"calendarDate": cdate, "values": {"fitnessAge": 36.5, "rhr": 58.0}}]
+
+    def get_lifetime_totals(self) -> dict[str, Any]:
+        return {"totalDistance": 1000000, "totalSteps": 5000000, "totalActiveDays": 500, "totalGoalsMetInDays": 300}
+
+    def get_user_statistics(self) -> dict[str, Any]:
+        return {"userMetrics": []}
+
+    def get_effective_goals(self, cdate: str) -> list[dict[str, Any]]:
+        return [{"goalType": "INTENSITY_MINUTES", "goalValue": 150.0}]
+
+    def get_fastest_splits(self, start: str, end: str, activity_type: str = "running") -> list[dict[str, Any]]:
+        return [{"distance": 1000, "activityId": 12345, "activityDate": end, "time": 270.0}]
+
+    def get_courses(self) -> list[dict[str, Any]]:
+        return [{"courseId": 1, "courseName": "Loop", "activityType": {"typeKey": "running"}, "distanceMeters": 5000.0}]
+
+    def get_earned_badges(self) -> list[dict[str, Any]]:
+        return [{"badgeId": 10, "badgeKey": "b1", "badgeName": "Runner", "badgePoints": 2, "badgeStartDate": "2026-11-01T00:00:00.0"}]
+
+    def get_rhr_daily(self, start: str, end: str) -> list[dict[str, Any]]:
+        return [{"calendarDate": start, "value": 58.0}]
+
+    def get_sleep_daily(self, start: str, end: str) -> list[dict[str, Any]]:
+        return [{"calendarDate": start, "values": {"totalSleepTimeInSeconds": 25200, "sleepScore": 80}}]
+
+    def get_hrv_data_range(self, start: str, end: str) -> dict[str, Any]:
+        return {"hrvSummaries": [{"calendarDate": start, "lastNightAvg": 50, "status": "BALANCED"}]}
+
+    def get_training_readiness_range(self, start: str, end: str) -> list[dict[str, Any]]:
+        return [{"calendarDate": start, "score": 82, "level": "HIGH"}]
+
+    def get_max_metrics_range(self, start: str, end: str, aggregation: str = "daily") -> list[dict[str, Any]]:
+        return [{"generic": {"calendarDate": start, "vo2MaxPreciseValue": 48.2}}]
 
 
 def test_input_validators() -> None:
@@ -510,6 +581,31 @@ def test_all_mcp_tools_and_downloads(
     res_rec = asyncio.run(server.mcp.call_tool("get_records_and_gear", {}))
     assert res_rec.structured_content["personal_records"][0]["typeId"] == 3
     assert res_rec.structured_content["gear"][0]["brand"] == "Asolo"
+    assert res_act.structured_content["weather"]["temp"] == 50
+
+    res_profile = asyncio.run(
+        server.mcp.call_tool("get_athlete_profile", {"date": "2026-12-04"})
+    )
+    assert "email" not in res_profile.structured_content["personal_info"]["userInfo"]
+    assert res_profile.structured_content["fitness_age"]["fitnessAge"] == 36.5
+    assert res_profile.structured_content["earned_badges"][0]["badgeName"] == "Runner"
+
+    res_hist = asyncio.run(
+        server.mcp.call_tool(
+            "get_historical_wellness_range",
+            {"start_date": "2026-01-01", "end_date": "2026-06-30"},
+        )
+    )
+    assert res_hist.structured_content["daily_steps"][0]["totalSteps"] == 9000
+    assert res_hist.structured_content["vo2_max_range"][0]["generic"]["vo2MaxPreciseValue"] == 48.2
+
+    with pytest.raises(ToolError, match="366 days"):
+        asyncio.run(
+            server.mcp.call_tool(
+                "get_historical_wellness_range",
+                {"start_date": "2024-01-01", "end_date": "2026-01-01"},
+            )
+        )
 
     db_dir = tmp_path / "db_test"
     db.build_health_db(
