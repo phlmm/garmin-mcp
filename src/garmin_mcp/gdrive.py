@@ -260,14 +260,14 @@ def sync_dir_with_rclone(local_dir: Path, remote: str) -> None:
             "rclone is not installed on PATH. Install rclone or use --gdrive-folder."
         )
     proc = subprocess.run(
-        ["rclone", "copy", str(local_dir), remote],
+        ["rclone", "sync", str(local_dir), remote],
         capture_output=True,
         text=True,
         check=False,
     )
     if proc.returncode != 0:
         raise RuntimeError(
-            f"rclone copy failed ({proc.returncode}): {proc.stderr.strip() or proc.stdout.strip()}"
+            f"rclone sync failed ({proc.returncode}): {proc.stderr.strip() or proc.stdout.strip()}"
         )
 
 

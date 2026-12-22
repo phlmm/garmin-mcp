@@ -887,6 +887,7 @@ def test_full_pipeline_move_iq_dedup_splits_sets_weekly_db_charts_and_context(
         "race_predictions_monthly",
         "endurance_score_weekly",
         "fastest_splits_running",
+        "road_activity_best",
     }
     assert (tmp_path / "latest" / "AGENTS.md").read_text(encoding="utf-8") == "# Test Health Analysis Guide\n"
 
@@ -1208,3 +1209,484 @@ def test_promote_list_dry_run_and_confirm(
     assert called[0]["duration_min"] == 30
     assert called[0]["activity_name"] == "Forgotten Ride"
     assert called[0]["time_zone"] == "Europe/Sofia"
+
+
+def test_is_transient_message_matches_network_errors() -> None:
+    assert sync._is_transient_message(
+        "Error executing tool get_user_and_devices: Login failed: Failed to retrieve social profile: network error"
+    )
+    assert sync._is_transient_message("Temporary failure in name resolution")
+    assert sync._is_transient_message("Network is unreachable")
+    assert sync._is_transient_message("Connection reset by peer")
+    assert not sync._is_transient_message("Garmin tokens not found")
+
+
+def test_mcp_client_exits_cleanly_on_tool_error(tmp_path: Path) -> None:
+    empty_tokens = tmp_path / "empty_tokens"
+    empty_tokens.mkdir()
+
+    async def _run() -> None:
+        async with sync.McpGarminClient(
+            token_dir=str(empty_tokens), backoff_seconds=()
+        ) as client:
+            await asyncio.wait_for(
+                client.call_tool("get_user_and_devices"), timeout=5.0
+            )
+
+    with pytest.raises(RuntimeError, match="Garmin tokens not found"):
+        asyncio.run(_run())
+
+
+def test_p0_recovery_time_sentinels_ghost_sleep_and_partial_day(tmp_path: Path) -> None:
+    raw_dir = tmp_path / "raw"
+    daily_dir = raw_dir / "daily"
+    hist_dir = raw_dir / "historical_wellness"
+    daily_dir.mkdir(parents=True)
+    hist_dir.mkdir(parents=True)
+
+    # Historical ghost sleep row (2019-10-25: 0 steps, 41340s light, 0 deep/rem/hr/score)
+    (hist_dir / "2019_H2.json").write_text(
+        json.dumps(
+            {
+                "daily_steps": [{"calendarDate": "2019-10-25", "totalSteps": 0}],
+                "sleep_daily": [
+                    {
+                        "calendarDate": "2019-10-25",
+                        "values": {
+                            "totalSleepTimeInSeconds": 41340,
+                            "deepTime": 0,
+                            "lightTime": 41340,
+                            "remTime": 0,
+                            "awakeTime": 0,
+                            "gmtSleepStartTimeInMillis": 1571956020000,
+                            "localSleepStartTimeInMillis": 1571966820000,
+                            "gmtSleepEndTimeInMillis": 1571997360000,
+                            "localSleepEndTimeInMillis": 1572008160000,
+                        },
+                    }
+                ],
+                "training_readiness_range": [
+                    {"calendarDate": "2024-07-20", "inputContext": "AFTER_WAKEUP_RESET", "score": 10, "recoveryTime": 5760}
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    # Dec 19: sensor off overnight, -1 stress sentinel, provisional midday RHR
+    (daily_dir / "2026-12-19.json").write_text(
+        json.dumps(
+            {
+                "date": "2026-12-19",
+                "daily_health": {
+                    "summary": {
+                        "totalSteps": 10258,
+                        "restingHeartRate": 76,
+                        "averageStressLevel": -1,
+                        "measurableAwakeDuration": 10000,
+                        "measurableAsleepDuration": 0,
+                        "bodyBatteryHighestValue": 39,
+                        "bodyBatteryAtWakeTime": None,
+                        "activeKilocalories": 300,
+                    },
+                    "stress": {"avgStressLevel": -1},
+                },
+                "sleep_and_hrv": {"sleep": {"dailySleepDTO": {}}, "hrv": {"hrvSummary": {}}},
+                "training_metrics": {"training_readiness": [{"score": 50, "recoveryTime": 1066}]},
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    # Dec 21: complete day with normal sleep and recoveryTime=1066 min (17.8 h)
+    (daily_dir / "2026-12-21.json").write_text(
+        json.dumps(
+            {
+                "date": "2026-12-21",
+                "daily_health": {
+                    "summary": {
+                        "totalSteps": 9000,
+                        "restingHeartRate": 62,
+                        "averageStressLevel": 25,
+                        "bodyBatteryHighestValue": 70,
+                        "bodyBatteryAtWakeTime": 68,
+                        "activeKilocalories": 500,
+                        "durationInMilliseconds": 86400000,
+                    }
+                },
+                "sleep_and_hrv": {
+                    "sleep": {
+                        "dailySleepDTO": {
+                            "sleepTimeSeconds": 25200,
+                            "avgHeartRate": 60,
+                            "sleepScores": {"overall": {"value": 80}},
+                        }
+                    },
+                    "hrv": {"hrvSummary": {"lastNightAvg": 50}},
+                },
+                "training_metrics": {"training_readiness": [{"score": 70, "recoveryTime": 1066}]},
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    # Dec 22: partial current morning (373 steps, durationInMilliseconds < 23h, recoveryTime=87 min -> 1.5 h)
+    (daily_dir / "2026-12-22.json").write_text(
+        json.dumps(
+            {
+                "date": "2026-12-22",
+                "daily_health": {
+                    "summary": {
+                        "totalSteps": 373,
+                        "restingHeartRate": 62,
+                        "averageStressLevel": 24,
+                        "bodyBatteryHighestValue": 38,
+                        "bodyBatteryAtWakeTime": 37,
+                        "activeKilocalories": 174,
+                        "durationInMilliseconds": 31080000,
+                    }
+                },
+                "sleep_and_hrv": {
+                    "sleep": {
+                        "dailySleepDTO": {
+                            "sleepTimeSeconds": 23820,
+                            "avgHeartRate": 61,
+                            "sleepScores": {"overall": {"value": 74}},
+                            "sleepStartTimestampGMT": 1797887991000,
+                            "sleepStartTimestampLocal": 1797895191000,
+                            "sleepEndTimestampGMT": 1797916311000,
+                            "sleepEndTimestampLocal": 1797923511000,
+                        },
+                        "sleepHeartRate": [
+                            {"startGMT": 1797890000000, "value": 64},
+                            {"startGMT": 1797895000000, "value": 60},
+                            {"startGMT": 1797908000000, "value": 56},
+                            {"startGMT": 1797915000000, "value": 62},
+                        ],
+                        "sleepLevels": [
+                            {"startGMT": "2026-12-21T21:30:00.0", "endGMT": "2026-12-21T21:35:00.0", "activityLevel": 3.0},
+                            {"startGMT": "2026-12-22T04:00:00.0", "endGMT": "2026-12-22T04:20:00.0", "activityLevel": 2.0},
+                            {"startGMT": "2026-12-22T04:50:00.0", "endGMT": "2026-12-22T05:11:51.0", "activityLevel": 3.0},
+                        ],
+                    },
+                    "hrv": {"hrvSummary": {"lastNightAvg": 48}},
+                },
+                "training_metrics": {"training_readiness": [{"score": 60, "recoveryTime": 87}]},
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    # Zeroed BIA row on 2025-11-18
+    (raw_dir / "body_composition.json").write_text(
+        json.dumps(
+            {
+                "weigh_ins": {
+                    "bad_bia": {
+                        "samplePk": 1,
+                        "calendarDate": "2025-11-18",
+                        "timestampGMT": 1763446592000,
+                        "weight": 79640.0,
+                        "bmi": 25.1,
+                        "bodyFat": 0.0,
+                        "bodyWater": 0.0,
+                        "muscleMass": 0.0,
+                        "boneMass": 0.0,
+                        "sourceType": "INDEX_SCALE",
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    summary = sync.generate_exports(
+        tmp_path, skip_charts=True, today=datetime.date(2026, 12, 22)
+    )
+    assert summary["manifest"]["latest_complete_date"] == "2026-12-21"
+
+    with (tmp_path / "latest" / "daily_health.csv").open(encoding="utf-8") as fh:
+        daily = {r["date"]: r for r in csv.DictReader(fh)}
+
+    # Recovery time unit fix
+    assert daily["2024-07-20"]["recovery_time_min"] == "5760"
+    assert daily["2024-07-20"]["recovery_time_hours"] == "96.0"
+    assert daily["2026-12-21"]["recovery_time_hours"] == "17.8"
+    assert daily["2026-12-22"]["recovery_time_min"] == "87"
+    assert daily["2026-12-22"]["recovery_time_hours"] == "1.5"
+
+    # Ghost sleep nullified
+    assert "UNWORN_GHOST_SLEEP" in json.loads(daily["2019-10-25"]["data_quality_flags"])
+    assert daily["2019-10-25"]["sleep_hours"] == ""
+
+    # -1 sentinel sanitized & provisional RHR flagged
+    assert daily["2026-12-19"]["stress_avg"] == ""
+    dec19_flags = set(json.loads(daily["2026-12-19"]["data_quality_flags"]))
+    assert {"SENSOR_OFF_OVERNIGHT", "PROVISIONAL_RHR"} <= dec19_flags
+
+    # Sleep architecture metrics
+    assert daily["2026-12-22"]["sleep_start_utc"].endswith("Z")
+    assert daily["2026-12-22"]["sleep_start_local"].endswith("+02:00")
+    assert daily["2026-12-22"]["sleep_hr_first_half_avg"] == "62.0"
+    assert daily["2026-12-22"]["sleep_hr_second_half_avg"] == "59.0"
+    assert daily["2026-12-22"]["sleep_hr_min_time_local"].endswith("+02:00")
+    assert daily["2026-12-22"]["final_90m_rem_min"] == "20.0"
+    assert daily["2026-12-22"]["wake_bouts_count"] == "1"
+
+    # Zeroed BIA row mapped to empty/NULL
+    with (tmp_path / "latest" / "body_composition.csv").open(encoding="utf-8") as fh:
+        bc = list(csv.DictReader(fh))
+    assert bc[0]["weight_kg"] == "79.64"
+    assert bc[0]["body_fat_pct"] == ""
+    assert bc[0]["body_water_pct"] == ""
+    assert bc[0]["muscle_mass_kg"] == ""
+    assert bc[0]["bone_mass_kg"] == ""
+
+    # Partial week excludes today's 373 steps from avg_steps
+    with (tmp_path / "latest" / "weekly_summary.csv").open(encoding="utf-8") as fh:
+        wk = list(csv.DictReader(fh))[-1]
+    assert wk["is_partial_week"] == "1"
+    assert wk["complete_days"] == "1"
+    assert wk["avg_steps"] == "9000"
+
+    brief = (tmp_path / "latest" / "health_brief.md").read_text(encoding="utf-8")
+    assert "recovery time: 1.5 h" in brief
+    assert "sensor_disabled_overnight" in brief
+    assert "Elevated resting HR on 2026-12-19" not in brief
+    assert "| Steps | 9629 |" in brief
+
+
+def test_p1_strength_ghost_set_weigh_in_dedup_zone_drift_and_rclone_sync(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    raw_dir = tmp_path / "raw"
+    (raw_dir / "activity_details").mkdir(parents=True)
+    (raw_dir / "daily").mkdir(parents=True)
+
+    # Config muting scott BIKE
+    (tmp_path / "config.toml").write_text(
+        '[alerts]\nmuted_gear_uuids = ["bike-uuid"]\n',
+        encoding="utf-8",
+    )
+
+    (raw_dir / "activities.json").write_text(
+        json.dumps(
+            {
+                "activities": {
+                    "100": {
+                        "activityId": 100,
+                        "activityName": "Strength",
+                        "startTimeLocal": "2026-12-22 07:40:53",
+                        "startTimeGMT": "2026-12-22 05:40:53",
+                        "activityType": {"typeKey": "strength_training"},
+                        "duration": 1158.0,
+                        "elapsedDuration": 1158.0,
+                    },
+                    "200": {
+                        "activityId": 200,
+                        "activityName": "Road 10K",
+                        "startTimeLocal": "2026-11-22 14:54:00",
+                        "startTimeGMT": "2026-11-22 12:54:00",
+                        "activityType": {"typeKey": "running"},
+                        "distance": 10050.0,
+                        "duration": 3600.0,
+                        "elevationGain": 45.0,
+                    },
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    (raw_dir / "activity_details" / "100.json").write_text(
+        json.dumps(
+            {
+                "activity_id": 100,
+                "summary": {
+                    "activityId": 100,
+                    "summaryDTO": {
+                        "startTimeLocal": "2026-12-22T07:40:53.0",
+                        "startTimeGMT": "2026-12-22T05:40:53.0",
+                    },
+                },
+                "splits": {"lapDTOs": []},
+                "exercise_sets": {
+                    "exerciseSets": [
+                        {
+                            "setType": "ACTIVE",
+                            "duration": 90.0,
+                            "repetitionCount": 5,
+                            "weight": 28000.0,
+                            "startTime": "2026-12-22T05:40:53.0",
+                            "exercises": [{"category": "TOTAL_BODY", "name": "MAN_MAKERS", "probability": 100.0}],
+                        },
+                        {
+                            "setType": "REST",
+                            "duration": 90.0,
+                            "repetitionCount": None,
+                            "weight": None,
+                            "startTime": "2026-12-22T05:42:23.0",
+                            "exercises": [],
+                        },
+                        {
+                            "setType": "ACTIVE",
+                            "duration": 90.0,
+                            "repetitionCount": 5,
+                            "weight": 28000.0,
+                            "startTime": "2026-12-22T05:43:53.0",
+                            "exercises": [{"category": "TOTAL_BODY", "name": "MAN_MAKERS", "probability": 100.0}],
+                        },
+                        # Trailing 0-rep < 5s ghost ACTIVE set -> MUST be stripped
+                        {
+                            "setType": "ACTIVE",
+                            "duration": 2.4,
+                            "repetitionCount": 0,
+                            "weight": 28000.0,
+                            "startTime": "2026-12-22T05:45:23.0",
+                            "exercises": [{"category": "TOTAL_BODY", "name": "MAN_MAKERS", "probability": 100.0}],
+                        },
+                    ]
+                },
+                "weather": None,
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    # Sleep end on 2026-12-22 at 05:11:51Z (07:11:51+02:00)
+    (raw_dir / "daily" / "2026-12-22.json").write_text(
+        json.dumps(
+            {
+                "date": "2026-12-22",
+                "daily_health": {"summary": {"totalSteps": 500, "durationInMilliseconds": 30000000}},
+                "sleep_and_hrv": {
+                    "sleep": {
+                        "dailySleepDTO": {
+                            "sleepTimeSeconds": 23000,
+                            "sleepStartTimestampGMT": 1797887991000,
+                            "sleepStartTimestampLocal": 1797895191000,
+                            "sleepEndTimestampGMT": 1797916311000,
+                            "sleepEndTimestampLocal": 1797923511000,
+                        }
+                    }
+                },
+                "training_metrics": {},
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    # Weigh-ins: 15-min cluster on Dec 15, USER_SETTING on Dec 20, INTRA_WORKOUT on Dec 22, FASTED_MORNING on Dec 22
+    (raw_dir / "body_composition.json").write_text(
+        json.dumps(
+            {
+                "weigh_ins": {
+                    "w1": {"samplePk": 1, "calendarDate": "2026-12-15", "timestampGMT": 1797312060000, "weight": 83230.0, "sourceType": "INDEX_SCALE"},
+                    "w2": {"samplePk": 2, "calendarDate": "2026-12-15", "timestampGMT": 1797312161000, "weight": 82710.0, "sourceType": "INDEX_SCALE"},
+                    "w3": {"samplePk": 3, "calendarDate": "2026-12-20", "timestampGMT": 1797750300000, "weight": 84000.0, "sourceType": "USER_SETTING"},
+                    "w4": {"samplePk": 4, "calendarDate": "2026-12-22", "timestampGMT": 1797917000000, "weight": 82330.0, "sourceType": "INDEX_SCALE"},
+                    "w5": {"samplePk": 5, "calendarDate": "2026-12-22", "timestampGMT": 1797918856000, "weight": 82900.0, "sourceType": "INDEX_SCALE"},
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    (raw_dir / "records_and_gear.json").write_text(
+        json.dumps(
+            {
+                "gear": [
+                    {"uuid": "bike-uuid", "gearType": "BIKE", "brand": "scott", "status": "ACTIVE", "distanceUsedMeters": 3000000.0, "maxUsageDistanceMeters": 644000.0}
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    (raw_dir / "athlete_profile.json").write_text(
+        json.dumps(
+            {
+                "heart_rate_zones": [
+                    {
+                        "sport": "DEFAULT",
+                        "trainingMethod": "LACTATE_THRESHOLD",
+                        "maxHeartRateUsed": 195,
+                        "lactateThresholdHeartRateUsed": 173,
+                        "zone4Floor": 156,
+                        "zone5Floor": 176,
+                    }
+                ],
+                "fastest_splits_running": [
+                    {"distance": 10000, "activityId": 200, "activityDate": "2026-11-22", "time": 3600.0}
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    sync.generate_exports(tmp_path, skip_charts=True, today=datetime.date(2026, 12, 22))
+
+    # Ghost set stripped & strength metrics populated
+    with (tmp_path / "latest" / "strength_sets.csv").open(encoding="utf-8") as fh:
+        sets = list(csv.DictReader(fh))
+    assert len(sets) == 3
+    assert sets[0]["start_time_utc"].endswith("Z")
+    assert sets[0]["start_time_local"].endswith("+02:00")
+
+    with (tmp_path / "latest" / "activities.csv").open(encoding="utf-8") as fh:
+        acts = {r["activity_id"]: r for r in csv.DictReader(fh)}
+    assert acts["100"]["working_sets"] == "2"
+    assert acts["100"]["total_reps"] == "10"
+    assert acts["100"]["tonnage_kg"] == "280.0"
+    assert acts["100"]["work_to_rest_ratio"] == "2.0"
+    assert "MAN_MAKERS:2x5@28kg" in acts["100"]["strength_summary"]
+
+    # Weigh-in deduplication & context classification
+    with (tmp_path / "latest" / "body_composition.csv").open(encoding="utf-8") as fh:
+        bc = list(csv.DictReader(fh))
+    assert len(bc) == 4  # Dec 15 15-min cluster collapsed to 82.71 kg
+    assert bc[0]["weight_kg"] == "82.71"
+    user_row = next(r for r in bc if r["source"] == "USER_SETTING")
+    assert user_row["included_in_trend"] == "0"
+    dec22_rows = {r["weigh_in_context"]: r for r in bc if r["date"] == "2026-12-22"}
+    assert dec22_rows["FASTED_MORNING"]["included_in_trend"] == "1"
+    assert dec22_rows["INTRA_WORKOUT"]["included_in_trend"] == "0"
+
+    # Surface-specific benchmarks
+    with (tmp_path / "latest" / "fitness_benchmarks.csv").open(encoding="utf-8") as fh:
+        benches = list(csv.DictReader(fh))
+    split_10k = next(r for r in benches if r["category"] == "fastest_splits_running" and r["metric"] == "10K")
+    assert split_10k["activity_type"] == "running"
+    assert split_10k["elevation_gain_m"] == "45"
+    assert any(r["category"] == "road_activity_best" and r["metric"] == "10K" for r in benches)
+
+    # Alert hygiene: muted scott BIKE, active hr_zone_lthr_mismatch
+    brief = (tmp_path / "latest" / "health_brief.md").read_text(encoding="utf-8")
+    assert "scott (BIKE)" not in brief
+    assert "hr_zone_lthr_mismatch" in brief
+    assert "### Fastest Road Running Splits & Efforts" in brief
+
+    # Manifest written
+    manifest = json.loads((tmp_path / "latest" / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest["row_counts"]["strength_sets"] == 3
+
+    # promote._format_garmin_start strips timezone offsets
+    assert promote._format_garmin_start("2026-12-22T09:00:00+02:00") == "2026-12-22T09:00:00.000"
+
+    # rclone helper calls 'rclone sync'
+    cmds: list[list[str]] = []
+    monkeypatch.setattr(gdrive.shutil, "which", lambda _n: "/usr/bin/rclone")
+
+    class FakeProc:
+        returncode = 0
+        stderr = ""
+        stdout = ""
+
+    def fake_run(cmd: list[str], **_: Any) -> FakeProc:
+        cmds.append(cmd)
+        return FakeProc()
+
+    monkeypatch.setattr(gdrive.subprocess, "run", fake_run)
+    gdrive.sync_dir_with_rclone(tmp_path / "latest", "gdrive:GarminHealth")
+    assert cmds[0][:2] == ["rclone", "sync"]
+
+

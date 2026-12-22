@@ -86,7 +86,12 @@ def _plot_recovery_90d(
     hrv_7d = [_to_float(r.get("hrv_weekly_avg_ms")) for _, r in parsed]
     hrv_low = [_to_float(r.get("hrv_baseline_low")) for _, r in parsed]
     hrv_high = [_to_float(r.get("hrv_baseline_high")) for _, r in parsed]
-    rhr = [_to_float(r.get("resting_hr")) for _, r in parsed]
+    rhr = [
+        None
+        if "PROVISIONAL_RHR" in (r.get("data_quality_flags") or "")
+        else _to_float(r.get("resting_hr"))
+        for _, r in parsed
+    ]
     rhr_7d = [_to_float(r.get("rhr_7d_avg")) for _, r in parsed]
     sleep_h = [_to_float(r.get("sleep_hours")) for _, r in parsed]
     bb_wake = [_to_float(r.get("body_battery_wake")) for _, r in parsed]
@@ -293,10 +298,14 @@ def _plot_training_load_90d(
 
 
 def _plot_body_composition(
-    body_rows: list[dict[str, str]], charts_dir: Path
+    body_rows: list[dict[str, str]],
+    charts_dir: Path,
+    daily_rows: list[dict[str, str]] | None = None,
 ) -> Path | None:
     pts: list[tuple[datetime.date, float | None, float | None, float | None]] = []
     for row in body_rows:
+        if row.get("included_in_trend") not in ("1", "", None):
+            continue
         d = _to_date(row.get("date"))
         w = _to_float(row.get("weight_kg"))
         if d is not None and w is not None:
@@ -317,7 +326,21 @@ def _plot_body_composition(
     bf = [(d, f) for d, _, _, f in pts if f is not None]
 
     fig, ax0 = plt.subplots(figsize=(11, 5.5))
-    ax0.plot(dates, weights, color="#1d4ed8", linewidth=1.8, marker="o", markersize=2.5, label="Weight (kg)")
+    ax0.plot(dates, weights, color="#1d4ed8", linewidth=1.4, alpha=0.65, marker="o", markersize=2.5, label="Weight (kg)")
+    ewma_pts: list[tuple[datetime.date, float]] = []
+    for row in (daily_rows or []):
+        d = _to_date(row.get("date"))
+        ew = _to_float(row.get("fasted_weight_7d_ewma_kg"))
+        if d is not None and ew is not None:
+            ewma_pts.append((d, ew))
+    if len(ewma_pts) >= 2:
+        ax0.plot(
+            [p[0] for p in ewma_pts],
+            [p[1] for p in ewma_pts],
+            color="#1e3a8a",
+            linewidth=2.0,
+            label="Fasted Weight 7d EWMA (kg)",
+        )
     if muscle:
         ax0.plot(
             [p[0] for p in muscle],
@@ -522,20 +545,20 @@ def _plot_long_term_wellness(
     return out_path
 
 
-def generate_charts(data_dir: Path) -> list[Path]:
-    """Generate PNG trend charts into data_dir/latest/charts from exported CSVs."""
-    latest_dir = data_dir / "latest"
-    charts_dir = latest_dir / "charts"
-    daily_rows = _read_csv_rows(latest_dir / "daily_health.csv")
-    activity_rows = _read_csv_rows(latest_dir / "activities.csv")
-    body_rows = _read_csv_rows(latest_dir / "body_composition.csv")
-    weekly_rows = _read_csv_rows(latest_dir / "weekly_summary.csv")
+def generate_charts(data_dir: Path, latest_dir: Path | None = None) -> list[Path]:
+    """Generate PNG trend charts into latest_dir/charts from exported CSVs."""
+    target_latest = latest_dir if latest_dir is not None else (data_dir / "latest")
+    charts_dir = target_latest / "charts"
+    daily_rows = _read_csv_rows(target_latest / "daily_health.csv")
+    activity_rows = _read_csv_rows(target_latest / "activities.csv")
+    body_rows = _read_csv_rows(target_latest / "body_composition.csv")
+    weekly_rows = _read_csv_rows(target_latest / "weekly_summary.csv")
 
     generated: list[Path] = []
     for builder in (
         lambda: _plot_recovery_90d(daily_rows, charts_dir),
         lambda: _plot_training_load_90d(daily_rows, activity_rows, charts_dir),
-        lambda: _plot_body_composition(body_rows, charts_dir),
+        lambda: _plot_body_composition(body_rows, charts_dir, daily_rows=daily_rows),
         lambda: _plot_running_efficiency(activity_rows, charts_dir),
         lambda: _plot_long_term_wellness(weekly_rows, charts_dir),
     ):

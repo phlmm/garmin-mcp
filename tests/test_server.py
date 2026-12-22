@@ -35,6 +35,11 @@ EXPECTED_TOOLS = {
     "get_athlete_profile",
     "get_historical_wellness_range",
     "query_local_health_db",
+    "log_anthropometrics",
+    "log_daily_intervention",
+    "log_lab_results",
+    "push_structured_workout",
+    "sync_health_data",
 }
 
 
@@ -663,3 +668,255 @@ def test_stdio_subprocess_handshake(tmp_path: Path) -> None:
                     return {tool.name for tool in listed.tools}
 
     assert asyncio.run(_run_handshake()) == EXPECTED_TOOLS
+
+
+def test_annotations_sidecar_tools_and_attach(tmp_path: Path) -> None:
+    data_dir = tmp_path / "data"
+    raw_dir = data_dir / "raw"
+    raw_dir.mkdir(parents=True)
+    (raw_dir / "athlete_profile.json").write_text(
+        json.dumps({"personal_info": {"biometricProfile": {"height": 178.0}}}),
+        encoding="utf-8",
+    )
+    db.build_health_db(
+        data_dir,
+        {
+            "daily_health": (
+                ["date", "steps", "sleep_hours"],
+                [{"date": "2026-12-22", "steps": 9000, "sleep_hours": 6.6}],
+            )
+        },
+    )
+
+    res_anth = asyncio.run(
+        server.mcp.call_tool(
+            "log_anthropometrics",
+            {
+                "date": "2026-12-22",
+                "waist_navel_cm": 85.0,
+                "notes": "Morning fasted",
+                "data_dir": str(data_dir),
+            },
+        )
+    )
+    assert res_anth.structured_content["whtr"] == round(85.0 / 178.0, 4)
+
+    res_tag = asyncio.run(
+        server.mcp.call_tool(
+            "log_daily_intervention",
+            {
+                "date": "2026-12-22",
+                "category": "supplement",
+                "item": "L-theanine",
+                "dose": 200.0,
+                "unit": "mg",
+                "time_local": "22:30",
+                "notes": "Before sleep",
+                "data_dir": str(data_dir),
+            },
+        )
+    )
+    assert res_tag.structured_content["item"] == "L-theanine"
+
+    res_lab = asyncio.run(
+        server.mcp.call_tool(
+            "log_lab_results",
+            {
+                "draw_date": "2027-01-15",
+                "fasted": True,
+                "washout_days": 5,
+                "markers_json": json.dumps(
+                    {
+                        "total_testosterone": {
+                            "value": 19.2,
+                            "unit": "nmol/L",
+                            "ref_low": 8.6,
+                            "ref_high": 29.0,
+                        },
+                        "shbg": 38.0,
+                    }
+                ),
+                "data_dir": str(data_dir),
+            },
+        )
+    )
+    assert res_lab.structured_content["markers_logged"] == 2
+
+    res_join = asyncio.run(
+        server.mcp.call_tool(
+            "query_local_health_db",
+            {
+                "sql": (
+                    "SELECT d.date, m.waist_navel_cm, m.whtr, t.item, t.dose "
+                    "FROM daily_health d "
+                    "JOIN notes.manual_metrics m ON m.date = d.date "
+                    "JOIN notes.daily_tags t ON t.date = d.date"
+                ),
+                "data_dir": str(data_dir),
+            },
+        )
+    )
+    assert res_join.structured_content["attached_databases"] == ["notes"]
+    assert res_join.structured_content["rows"][0]["item"] == "L-theanine"
+    assert res_join.structured_content["rows"][0]["waist_navel_cm"] == 85.0
+
+    with pytest.raises(ToolError):
+        asyncio.run(
+            server.mcp.call_tool(
+                "query_local_health_db",
+                {
+                    "sql": "INSERT INTO notes.daily_tags (date, category, item, created_at_utc) VALUES ('2026-12-22', 'x', 'y', 'z')",
+                    "data_dir": str(data_dir),
+                },
+            )
+        )
+
+
+def test_push_structured_workout_dry_run_and_replace(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    exercises = json.dumps(
+        [
+            {
+                "category": "SQUAT",
+                "exercise_name": "GOBLET_SQUAT",
+                "sets": 4,
+                "reps": 5,
+                "weight_kg": 24.0,
+                "rest_seconds": 90,
+            }
+        ]
+    )
+    dry_res = asyncio.run(
+        server.mcp.call_tool(
+            "push_structured_workout",
+            {
+                "workout_name": "Strength A",
+                "exercises_json": exercises,
+                "dry_run": True,
+            },
+        )
+    )
+    assert dry_res.structured_content["dry_run"] is True
+    step0 = dry_res.structured_content["payload"]["workoutSegments"][0]["workoutSteps"][0]
+    assert step0["numberOfIterations"] == 4
+    assert step0["workoutSteps"][0]["weightValue"] == 24000.0
+
+    calls: list[tuple[str, Any]] = []
+
+    class FakeWorkoutClient:
+        def get_workouts(self, start: int = 0, limit: int = 100) -> list[dict[str, Any]]:
+            return [
+                {
+                    "workoutId": 555,
+                    "ownerId": 42,
+                    "workoutName": "Strength A",
+                    "sportType": {"sportTypeKey": "strength_training"},
+                }
+            ]
+
+        def update_workout(self, workout_id: int, payload: dict[str, Any]) -> dict[str, Any]:
+            calls.append(("update", (workout_id, payload["workoutName"])))
+            return {"workoutId": workout_id}
+
+        def upload_workout(self, payload: dict[str, Any]) -> dict[str, Any]:
+            calls.append(("create", payload["workoutName"]))
+            return {"workoutId": 777}
+
+    monkeypatch.setattr(auth.session, "call", lambda fn: fn(FakeWorkoutClient()))
+    upd_res = asyncio.run(
+        server.mcp.call_tool(
+            "push_structured_workout",
+            {
+                "workout_name": "Strength A",
+                "exercises_json": exercises,
+                "replace_existing": True,
+            },
+        )
+    )
+    assert upd_res.structured_content["action"] == "updated"
+    assert upd_res.structured_content["workout_id"] == 555
+    assert calls == [("update", (555, "Strength A"))]
+
+    with pytest.raises(ToolError, match="Unknown"):
+        asyncio.run(
+            server.mcp.call_tool(
+                "push_structured_workout",
+                {
+                    "workout_name": "Bad",
+                    "exercises_json": json.dumps([{"category": "NOT_A_CAT", "exercise_name": "FAKE_EX"}]),
+                    "dry_run": True,
+                },
+            )
+        )
+
+
+def test_mcp_resources_and_prompts(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    data_dir = tmp_path / "res_data"
+    latest_dir = data_dir / "latest"
+    charts_dir = latest_dir / "charts"
+    charts_dir.mkdir(parents=True)
+    (data_dir / "AGENTS.md").write_text("# Guide\n", encoding="utf-8")
+    (latest_dir / "health_brief.md").write_text("# Brief\n", encoding="utf-8")
+    (latest_dir / "manifest.json").write_text('{"ok": true}\n', encoding="utf-8")
+    (charts_dir / "recovery_trends_90d.png").write_bytes(b"\x89PNG\r\n\x1a\n")
+    monkeypatch.setenv("GARMIN_DATA_DIR", str(data_dir))
+
+    async def _check() -> None:
+        res_list = await server.mcp.list_resources()
+        uris = {str(r.uri) for r in res_list}
+        assert {"garmin://brief/latest", "garmin://guide/agents", "garmin://manifest/latest"} <= uris
+
+        brief_contents = await server.mcp.read_resource("garmin://brief/latest")
+        assert brief_contents[0].content == "# Brief\n"
+
+        guide_contents = await server.mcp.read_resource("garmin://guide/agents")
+        assert guide_contents[0].content == "# Guide\n"
+
+        manifest_contents = await server.mcp.read_resource("garmin://manifest/latest")
+        assert json.loads(manifest_contents[0].content)["ok"] is True
+
+        png_contents = await server.mcp.read_resource("garmin://charts/recovery_trends_90d")
+        assert png_contents[0].content.startswith(b"\x89PNG")
+
+        prompts = await server.mcp.list_prompts()
+        assert {"daily_recovery_review", "training_and_body_trend_review"} <= {p.name for p in prompts}
+
+    asyncio.run(_check())
+
+
+def test_sync_health_data_tool_uses_in_process_client(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from garmin_mcp import sync as sync_mod
+
+    captured: dict[str, Any] = {}
+
+    async def fake_run_sync(args: Any, *, client: Any = None) -> int:
+        captured["days"] = args.days
+        captured["refresh_days"] = args.refresh_days
+        captured["gdrive_remote"] = args.gdrive_remote
+        captured["client_type"] = type(client).__name__
+        latest = Path(args.data_dir) / "latest"
+        latest.mkdir(parents=True, exist_ok=True)
+        (latest / "manifest.json").write_text(
+            json.dumps({"latest_complete_date": "2026-12-21"}),
+            encoding="utf-8",
+        )
+        return 0
+
+    monkeypatch.setattr(sync_mod, "run_sync", fake_run_sync)
+    res = asyncio.run(
+        server.mcp.call_tool(
+            "sync_health_data",
+            {"days_back": 3, "mirror_gdrive": True, "data_dir": str(tmp_path)},
+        )
+    )
+    assert res.structured_content["exit_code"] == 0
+    assert res.structured_content["manifest"]["latest_complete_date"] == "2026-12-21"
+    assert captured == {
+        "days": 3,
+        "refresh_days": 3,
+        "gdrive_remote": "gdrive:GarminHealth",
+        "client_type": "InProcessGarminClient",
+    }

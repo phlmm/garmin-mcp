@@ -4,6 +4,7 @@ import argparse
 import csv
 import datetime
 import os
+import re
 import sys
 from pathlib import Path
 from typing import Any
@@ -85,6 +86,7 @@ def list_candidates(
 
 def _format_garmin_start(start_time_local: str) -> str:
     clean = start_time_local.strip().replace(" ", "T")
+    clean = re.sub(r"(?:Z|[+-]\d{2}:\d{2})$", "", clean)
     if len(clean) == 19:
         return f"{clean}.000"
     return clean

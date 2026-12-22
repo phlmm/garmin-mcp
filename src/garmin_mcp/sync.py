@@ -4,18 +4,26 @@ import argparse
 import asyncio
 import csv
 import datetime
+from decimal import Decimal, ROUND_HALF_UP
+import hashlib
 import json
 import logging
 import os
 import re
+import shutil
+import subprocess
 import sys
 import tempfile
+import tomllib
 from pathlib import Path
 from typing import Any
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+import anyio
 from mcp.client.session import ClientSession
 from mcp.client.stdio import StdioServerParameters, stdio_client
 
+from garmin_mcp.annotations import load_recent_annotations
 from garmin_mcp.db import build_health_db
 from garmin_mcp.gdrive import sync_dir_with_rclone, upload_dir_to_gdrive
 from garmin_mcp.report import generate_charts
@@ -37,6 +45,71 @@ PACE_ACTIVITY_TYPES = frozenset(
 )
 DECOUPLING_ACTIVITY_TYPES = frozenset(
     {"running", "trail_running", "treadmill_running", "cycling", "hiking"}
+)
+
+DEFAULT_TIMEZONE = "Europe/Sofia"
+PARTIAL_DAY_DURATION_MS = 82_800_000
+DETAIL_INVALIDATE_DAYS = 14
+WEIGH_IN_CLUSTER_SECS = 900.0
+SCALE_PREFER_WINDOW_DAYS = 30
+EWMA_ALPHA_7D = 2.0 / (7.0 + 1.0)
+EWMA_MAX_CARRY_DAYS = 14
+OMITTED_SAMPLES_RE = re.compile(r"^<(\d+)\s+samples\s+omitted")
+RECOVERY_FLAG_BAD_RHR = frozenset(
+    {"PROVISIONAL_RHR", "SENSOR_OFF_OVERNIGHT", "UNWORN_GHOST_SLEEP"}
+)
+DAYTIME_CUMULATIVE_COLS = frozenset(
+    {
+        "steps",
+        "distance_km",
+        "floors_ascended",
+        "calories_total",
+        "calories_active",
+        "calories_bmr",
+        "moderate_intensity_min",
+        "vigorous_intensity_min",
+        "stress_avg",
+        "stress_max",
+        "stress_rest_min",
+        "stress_low_min",
+        "stress_med_min",
+        "stress_high_min",
+        "body_battery_high",
+        "body_battery_low",
+        "body_battery_charged",
+        "body_battery_drained",
+        "auto_activity_count",
+        "auto_activity_min",
+    }
+)
+MORNING_FINALIZED_COLS = frozenset(
+    {
+        "resting_hr",
+        "sleep_hours",
+        "deep_min",
+        "light_min",
+        "rem_min",
+        "awake_min",
+        "sleep_score",
+        "sleep_avg_hr",
+        "sleep_avg_stress",
+        "sleep_need_min",
+        "hrv_last_night_ms",
+        "hrv_weekly_avg_ms",
+        "hrv_5min_high_ms",
+        "body_battery_wake",
+        "body_battery_sleep_gain",
+        "training_readiness_score",
+        "recovery_time_min",
+        "recovery_time_hours",
+    }
+)
+ROAD_RUNNING_TYPES = frozenset({"running", "treadmill_running", "track_running", "street_running"})
+STANDARD_RACE_DISTANCES: tuple[tuple[str, float, float], ...] = (
+    ("5K", 4950.0, 5300.0),
+    ("10K", 9900.0, 10600.0),
+    ("Half Marathon", 20900.0, 22200.0),
+    ("Marathon", 41900.0, 44500.0),
 )
 
 DAILY_HEALTH_COLUMNS = [
@@ -70,6 +143,10 @@ DAILY_HEALTH_COLUMNS = [
     "resp_sleep_avg",
     "spo2_avg",
     "spo2_low",
+    "sleep_start_utc",
+    "sleep_end_utc",
+    "sleep_start_local",
+    "sleep_end_local",
     "sleep_hours",
     "deep_min",
     "light_min",
@@ -78,6 +155,11 @@ DAILY_HEALTH_COLUMNS = [
     "sleep_score",
     "sleep_qualifier",
     "sleep_avg_hr",
+    "sleep_hr_first_half_avg",
+    "sleep_hr_second_half_avg",
+    "sleep_hr_min_time_local",
+    "final_90m_rem_min",
+    "wake_bouts_count",
     "sleep_avg_stress",
     "sleep_need_min",
     "hrv_last_night_ms",
@@ -88,7 +170,8 @@ DAILY_HEALTH_COLUMNS = [
     "hrv_baseline_high",
     "training_readiness_score",
     "training_readiness_level",
-    "recovery_time",
+    "recovery_time_min",
+    "recovery_time_hours",
     "training_status",
     "load_balance_feedback",
     "acute_load",
@@ -100,12 +183,15 @@ DAILY_HEALTH_COLUMNS = [
     "hill_score",
     "auto_activity_count",
     "auto_activity_min",
+    "fasted_weight_7d_ewma_kg",
+    "data_quality_flags",
 ]
 
 ACTIVITIES_COLUMNS = [
     "activity_id",
     "source",
     "date",
+    "start_time_utc",
     "start_time_local",
     "name",
     "type",
@@ -134,6 +220,10 @@ ACTIVITIES_COLUMNS = [
     "hr_z4_min",
     "hr_z5_min",
     "strength_summary",
+    "working_sets",
+    "total_reps",
+    "tonnage_kg",
+    "work_to_rest_ratio",
     "weather_temp_c",
     "weather_feels_like_c",
     "weather_humidity_pct",
@@ -142,7 +232,8 @@ ACTIVITIES_COLUMNS = [
 
 BODY_COMPOSITION_COLUMNS = [
     "date",
-    "timestamp_gmt",
+    "timestamp_utc",
+    "timestamp_local",
     "weight_kg",
     "bmi",
     "body_fat_pct",
@@ -152,6 +243,8 @@ BODY_COMPOSITION_COLUMNS = [
     "visceral_fat",
     "metabolic_age",
     "source",
+    "weigh_in_context",
+    "included_in_trend",
 ]
 
 ACTIVITY_SPLITS_COLUMNS = [
@@ -188,13 +281,16 @@ STRENGTH_SETS_COLUMNS = [
     "reps",
     "weight_kg",
     "duration_sec",
-    "start_time",
+    "start_time_utc",
+    "start_time_local",
 ]
 
 WEEKLY_SUMMARY_COLUMNS = [
     "week_start",
     "week_end",
     "days_tracked",
+    "complete_days",
+    "is_partial_week",
     "avg_steps",
     "avg_resting_hr",
     "avg_sleep_hours",
@@ -214,6 +310,7 @@ WEEKLY_SUMMARY_COLUMNS = [
     "auto_hours",
     "avg_weight_kg",
     "weight_delta_kg",
+    "fasted_weight_7d_ewma_kg",
 ]
 
 PERSONAL_RECORD_COLUMNS = [
@@ -245,10 +342,10 @@ GEAR_COLUMNS = [
 MOVE_IQ_COLUMNS = [
     "event_id",
     "date",
+    "start_time_utc",
+    "end_time_utc",
     "start_time_local",
     "end_time_local",
-    "start_time_gmt",
-    "end_time_gmt",
     "activity_type",
     "activity_sub_type",
     "duration_min",
@@ -268,6 +365,8 @@ FITNESS_BENCHMARKS_COLUMNS = [
     "value",
     "secondary_value",
     "unit",
+    "activity_type",
+    "elevation_gain_m",
     "details",
 ]
 
@@ -349,6 +448,13 @@ def _is_transient_message(message: str) -> bool:
             "timeout",
             "timed out",
             "connection",
+            "network error",
+            "name resolution",
+            "temporary failure",
+            "unreachable",
+            "reset by peer",
+            "broken pipe",
+            "eof",
             "temporarily unavailable",
             "remote",
             "502",
@@ -451,6 +557,280 @@ def _round_num(value: Any, digits: int = 2) -> float | int | None:
     return round(n, digits)
 
 
+def _non_neg(value: Any, digits: int = 0) -> float | int | None:
+    """Return rounded numeric value when >= 0, mapping negative sentinels to None."""
+    n = _num(value)
+    if n is None or n < 0:
+        return None
+    return int(round(n)) if digits == 0 else round(n, digits)
+
+
+def _pos(value: Any, digits: int = 0) -> float | int | None:
+    """Return rounded numeric value when > 0, mapping zero/negative sentinels to None."""
+    n = _num(value)
+    if n is None or n <= 0:
+        return None
+    return int(round(n)) if digits == 0 else round(n, digits)
+
+
+def _minutes_to_hours(minutes: int | float) -> float:
+    """Convert minutes to hours rounded half-up to 1 decimal place (87 -> 1.5)."""
+    q = (Decimal(str(minutes)) / Decimal("60")).quantize(
+        Decimal("0.1"), rounding=ROUND_HALF_UP
+    )
+    return float(q)
+
+
+def _safe_div_pos(value: Any, divisor: float, digits: int = 2) -> float | None:
+    """Divide strictly positive numeric values, mapping <= 0 sentinels to None."""
+    n = _num(value)
+    if n is None or n <= 0:
+        return None
+    return round(n / divisor, digits)
+
+
+def _safe_div_non_neg(value: Any, divisor: float, digits: int = 2) -> float | None:
+    """Divide non-negative numeric values, mapping negative sentinels to None."""
+    n = _num(value)
+    if n is None or n < 0:
+        return None
+    return round(n / divisor, digits)
+
+
+def _resolve_timezone(athlete_payload: dict[str, Any] | None = None) -> ZoneInfo:
+    """Resolve athlete IANA timezone, defaulting to Europe/Sofia."""
+    if isinstance(athlete_payload, dict):
+        p_info = _as_dict(athlete_payload.get("personal_info"))
+        u_info = _as_dict(p_info.get("userInfo"))
+        tz_name = str(u_info.get("timeZone") or p_info.get("timeZone") or "").strip()
+        if tz_name:
+            try:
+                return ZoneInfo(tz_name)
+            except ZoneInfoNotFoundError:
+                pass
+    return ZoneInfo(DEFAULT_TIMEZONE)
+
+
+def _parse_local_dt(ts: Any) -> datetime.datetime | None:
+    """Parse Garmin local timestamps ('YYYY-MM-DD HH:MM:SS' or ISO) into naive datetime."""
+    if isinstance(ts, (int, float)) and not isinstance(ts, bool) and ts > 0:
+        return datetime.datetime.fromtimestamp(
+            ts / 1000.0, tz=datetime.timezone.utc
+        ).replace(tzinfo=None)
+    if not isinstance(ts, str) or not ts.strip():
+        return None
+    clean = ts.strip().replace("T", " ")
+    clean = re.sub(r"(?:Z|[+-]\d{2}:\d{2})$", "", clean)
+    if "." in clean:
+        clean = clean.split(".", 1)[0]
+    try:
+        return datetime.datetime.fromisoformat(clean)
+    except ValueError:
+        return None
+
+
+def _parse_utc_dt(ts: Any) -> datetime.datetime | None:
+    """Parse Garmin GMT timestamps (epoch ms or string) into aware UTC datetime."""
+    if isinstance(ts, (int, float)) and not isinstance(ts, bool) and ts > 0:
+        return datetime.datetime.fromtimestamp(
+            ts / 1000.0, tz=datetime.timezone.utc
+        )
+    if not isinstance(ts, str) or not ts.strip():
+        return None
+    clean = ts.strip().replace("T", " ")
+    has_tz = bool(re.search(r"(?:Z|[+-]\d{2}:\d{2})$", clean))
+    if clean.endswith("Z"):
+        clean = clean[:-1]
+    if "." in clean and not has_tz:
+        clean = clean.split(".", 1)[0]
+    try:
+        dt = datetime.datetime.fromisoformat(clean)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=datetime.timezone.utc)
+    return dt.astimezone(datetime.timezone.utc)
+
+
+def _format_utc_z(dt: datetime.datetime | None) -> str:
+    if dt is None:
+        return ""
+    utc_dt = dt.astimezone(datetime.timezone.utc) if dt.tzinfo else dt.replace(tzinfo=datetime.timezone.utc)
+    return utc_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _format_local_iso(
+    dt_utc: datetime.datetime | None,
+    tz: ZoneInfo | datetime.timezone = ZoneInfo(DEFAULT_TIMEZONE),
+) -> str:
+    if dt_utc is None:
+        return ""
+    aware_utc = (
+        dt_utc.astimezone(datetime.timezone.utc)
+        if dt_utc.tzinfo
+        else dt_utc.replace(tzinfo=datetime.timezone.utc)
+    )
+    local_dt = aware_utc.astimezone(tz)
+    offset = local_dt.strftime("%z")
+    offset_fmt = f"{offset[:3]}:{offset[3:]}" if len(offset) == 5 else "+00:00"
+    return local_dt.strftime("%Y-%m-%dT%H:%M:%S") + offset_fmt
+
+
+def _pair_utc_and_local(
+    gmt_val: Any,
+    local_val: Any,
+    default_tz: ZoneInfo,
+    offset_override: datetime.timedelta | None = None,
+) -> tuple[str, str]:
+    """Return paired (iso_utc_Z, iso_local_with_offset) timestamps."""
+    utc_dt = _parse_utc_dt(gmt_val)
+    local_naive = _parse_local_dt(local_val)
+
+    if utc_dt is not None and local_naive is not None:
+        raw_offset_s = (local_naive - utc_dt.replace(tzinfo=None)).total_seconds()
+        offset_mins = int(round(raw_offset_s / 60.0))
+        if -14 * 60 <= offset_mins <= 14 * 60:
+            tz_obj = datetime.timezone(datetime.timedelta(minutes=offset_mins))
+            return _format_utc_z(utc_dt), _format_local_iso(utc_dt, tz_obj)
+
+    if utc_dt is not None:
+        tz_use: ZoneInfo | datetime.timezone = (
+            datetime.timezone(offset_override) if offset_override is not None else default_tz
+        )
+        return _format_utc_z(utc_dt), _format_local_iso(utc_dt, tz_use)
+
+    if local_naive is not None:
+        if offset_override is not None:
+            tz_fixed = datetime.timezone(offset_override)
+            aware_local = local_naive.replace(tzinfo=tz_fixed)
+            return _format_utc_z(aware_local), _format_local_iso(aware_local, tz_fixed)
+        aware_local = local_naive.replace(tzinfo=default_tz)
+        return _format_utc_z(aware_local), _format_local_iso(aware_local, default_tz)
+
+    return "", ""
+
+
+def _parse_flags(flags_val: Any) -> list[str]:
+    if isinstance(flags_val, list):
+        return [str(x) for x in flags_val if x]
+    if isinstance(flags_val, str) and flags_val.strip():
+        try:
+            parsed = json.loads(flags_val)
+            if isinstance(parsed, list):
+                return [str(x) for x in parsed if x]
+        except json.JSONDecodeError:
+            return [p.strip() for p in flags_val.split(",") if p.strip()]
+    return []
+
+
+def _format_flags(flags: list[str] | set[str]) -> str:
+    clean = sorted({str(f) for f in flags if f})
+    return json.dumps(clean)
+
+
+def _git_short_sha() -> str:
+    repo_root = Path(__file__).resolve().parents[2]
+    if not (repo_root / ".git").exists():
+        return ""
+    try:
+        proc = subprocess.run(
+            ["git", "rev-parse", "--short", "HEAD"],
+            cwd=str(repo_root),
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+        if proc.returncode == 0:
+            return proc.stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return ""
+
+
+def _activity_fingerprint(act: dict[str, Any]) -> str:
+    """Compute a stable SHA-256 fingerprint for 14-day activity_details cache invalidation."""
+    payload = {
+        "activityName": act.get("activityName"),
+        "lastModified": act.get("lastModified") or act.get("updateDate") or act.get("lastUpdateDate"),
+        "duration": _round_num(act.get("duration"), 1),
+        "calories": _round_num(act.get("calories"), 0),
+        "totalSets": act.get("totalSets"),
+        "activeSets": act.get("activeSets"),
+        "totalExerciseReps": act.get("totalExerciseReps"),
+        "summarizedExerciseSets": act.get("summarizedExerciseSets"),
+    }
+    digest = hashlib.sha256(
+        json.dumps(payload, sort_keys=True, default=str).encode("utf-8")
+    ).hexdigest()
+    return digest[:16]
+
+
+def _extract_hr_sample_count(hr: dict[str, Any]) -> int:
+    vals = hr.get("heartRateValues")
+    if isinstance(vals, list):
+        return sum(
+            1
+            for pair in vals
+            if isinstance(pair, list)
+            and len(pair) >= 2
+            and isinstance(pair[1], (int, float))
+            and pair[1] > 0
+        )
+    if isinstance(vals, str):
+        m = OMITTED_SAMPLES_RE.match(vals.strip())
+        if m:
+            return int(m.group(1))
+    return 0
+
+
+def _load_data_config(data_dir: Path) -> dict[str, Any]:
+    """Load alert-hygiene and gdrive config from config.toml and profile_context.md."""
+    cfg: dict[str, Any] = {
+        "muted_gear_uuids": set(),
+        "ignore_max_distance": False,
+        "ignore_max_distance_types": set(),
+        "gdrive_remote": "",
+    }
+    toml_path = data_dir / "config.toml"
+    if toml_path.is_file():
+        try:
+            raw_cfg = tomllib.loads(toml_path.read_text(encoding="utf-8"))
+        except (OSError, tomllib.TOMLDecodeError) as exc:
+            logger.warning("Failed to parse %s: %s", toml_path, exc)
+            raw_cfg = {}
+        alerts_sec = raw_cfg.get("alerts") if isinstance(raw_cfg.get("alerts"), dict) else raw_cfg
+        muted = alerts_sec.get("muted_gear_uuids") if isinstance(alerts_sec, dict) else None
+        if isinstance(muted, list):
+            cfg["muted_gear_uuids"].update(str(u).strip() for u in muted if str(u).strip())
+        imd = alerts_sec.get("ignore_max_distance") if isinstance(alerts_sec, dict) else None
+        if isinstance(imd, bool):
+            cfg["ignore_max_distance"] = imd
+        elif isinstance(imd, list):
+            cfg["ignore_max_distance_types"].update(str(x).strip().upper() for x in imd if str(x).strip())
+        gdrive_sec = raw_cfg.get("gdrive")
+        if isinstance(gdrive_sec, dict) and gdrive_sec.get("remote"):
+            cfg["gdrive_remote"] = str(gdrive_sec["remote"]).strip()
+
+    ctx_path = data_dir / "profile_context.md"
+    if ctx_path.is_file():
+        raw_ctx = re.sub(r"<!--.*?-->", "", ctx_path.read_text(encoding="utf-8"), flags=re.DOTALL)
+        for line in raw_ctx.splitlines():
+            m_uuid = re.match(r"^\s*muted_gear_uuids\s*[:=]\s*(.+)$", line, re.IGNORECASE)
+            if m_uuid:
+                parts = re.split(r"[\s,;\"'\[\]]+", m_uuid.group(1))
+                cfg["muted_gear_uuids"].update(p for p in parts if len(p) >= 4)
+            m_imd = re.match(r"^\s*ignore_max_distance\s*[:=]\s*(.+)$", line, re.IGNORECASE)
+            if m_imd:
+                val = m_imd.group(1).strip().lower()
+                if val in {"true", "1", "yes"}:
+                    cfg["ignore_max_distance"] = True
+                elif val not in {"false", "0", "no", ""}:
+                    parts = re.split(r"[\s,;\"'\[\]]+", m_imd.group(1))
+                    cfg["ignore_max_distance_types"].update(p.upper() for p in parts if p)
+    return cfg
+
+
 def _first_present(*values: Any) -> Any:
     """Return the first value that is not None."""
     for value in values:
@@ -489,17 +869,68 @@ def _fmt_pace(speed_mps: Any, distance_m: Any, duration_s: Any) -> str:
     return f"{mins}:{secs:02d}"
 
 
-def _parse_local_dt(ts: Any) -> datetime.datetime | None:
-    """Parse Garmin local timestamps ('YYYY-MM-DD HH:MM:SS' or ISO) into naive datetime."""
-    if not isinstance(ts, str) or not ts.strip():
+class InProcessGarminClient:
+    """Async client calling garmin_mcp.server tool functions directly without spawning a subprocess."""
+
+    def __init__(self, backoff_seconds: tuple[int, ...] = RETRY_BACKOFF_SECONDS) -> None:
+        self._backoff_seconds = backoff_seconds
+
+    async def __aenter__(self) -> InProcessGarminClient:
+        return self
+
+    async def __aexit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
         return None
-    clean = ts.strip().replace("T", " ")
-    if "." in clean:
-        clean = clean.split(".", 1)[0]
-    try:
-        return datetime.datetime.fromisoformat(clean)
-    except ValueError:
-        return None
+
+    async def _call_once(self, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+        from garmin_mcp import server as mcp_server
+
+        fn = getattr(mcp_server, name, None)
+        if fn is None or not callable(fn):
+            raise RuntimeError(f"Unknown Garmin MCP tool: {name}")
+        try:
+            result = await anyio.to_thread.run_sync(lambda: fn(**arguments))
+        except Exception as exc:
+            message = str(exc) or f"Tool {name} failed."
+            if _is_rate_limit_message(message):
+                raise RateLimitError(message) from exc
+            raise RuntimeError(message) from exc
+        if isinstance(result, dict):
+            return result
+        return {"result": result}
+
+    async def call_tool(
+        self, name: str, arguments: dict[str, Any] | None = None
+    ) -> dict[str, Any]:
+        args = arguments or {}
+        attempts = len(self._backoff_seconds) + 1
+        for attempt in range(attempts):
+            try:
+                return await self._call_once(name, args)
+            except RateLimitError as exc:
+                if attempt >= len(self._backoff_seconds):
+                    raise
+                wait_s = self._backoff_seconds[attempt]
+                logger.warning(
+                    "Rate limited calling %s (%s). Sleeping %ss before retry.",
+                    name,
+                    exc,
+                    wait_s,
+                )
+                await asyncio.sleep(wait_s)
+            except RuntimeError as exc:
+                if not _is_transient_message(str(exc)) or attempt >= len(
+                    self._backoff_seconds
+                ):
+                    raise
+                wait_s = self._backoff_seconds[attempt]
+                logger.warning(
+                    "Transient error calling %s (%s). Sleeping %ss before retry.",
+                    name,
+                    exc,
+                    wait_s,
+                )
+                await asyncio.sleep(wait_s)
+        raise RuntimeError(f"Exhausted retries calling {name}.")
 
 
 class McpGarminClient:
@@ -531,19 +962,27 @@ class McpGarminClient:
         params = StdioServerParameters(command=self._server_command, env=env)
         self._stdio_cm = stdio_client(params)
         read_stream, write_stream = await self._stdio_cm.__aenter__()
-        self._session_cm = ClientSession(read_stream, write_stream)
-        self._session = await self._session_cm.__aenter__()
-        await self._session.initialize()
+        try:
+            self._session_cm = ClientSession(read_stream, write_stream)
+            self._session = await self._session_cm.__aenter__()
+            await self._session.initialize()
+        except BaseException:
+            await self.__aexit__(None, None, None)
+            raise
         return self
 
     async def __aexit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
-        if self._session_cm is not None:
-            await self._session_cm.__aexit__(exc_type, exc, tb)
-            self._session_cm = None
-            self._session = None
-        if self._stdio_cm is not None:
-            await self._stdio_cm.__aexit__(exc_type, exc, tb)
-            self._stdio_cm = None
+        try:
+            if self._session_cm is not None:
+                session_cm = self._session_cm
+                self._session_cm = None
+                self._session = None
+                await session_cm.__aexit__(None, None, None)
+        finally:
+            if self._stdio_cm is not None:
+                stdio_cm = self._stdio_cm
+                self._stdio_cm = None
+                await stdio_cm.__aexit__(None, None, None)
 
     async def _call_once(self, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
         if self._session is None:
@@ -697,11 +1136,218 @@ def _extract_vo2_max(training_status: dict[str, Any], max_metrics: Any) -> float
     return None
 
 
+def _compute_sleep_architecture(
+    sleep: dict[str, Any],
+    sleep_dto: dict[str, Any],
+    default_tz: ZoneInfo,
+) -> dict[str, Any]:
+    """Extract sleep window UTC/local timestamps, biphasic HR, final-90m REM, and wake bouts."""
+    s_gmt = sleep_dto.get("sleepStartTimestampGMT")
+    e_gmt = sleep_dto.get("sleepEndTimestampGMT")
+    s_loc = sleep_dto.get("sleepStartTimestampLocal")
+    e_loc = sleep_dto.get("sleepEndTimestampLocal")
+
+    start_utc, start_local = _pair_utc_and_local(s_gmt, s_loc, default_tz)
+    end_utc, end_local = _pair_utc_and_local(e_gmt, e_loc, default_tz)
+
+    start_dt = _parse_utc_dt(s_gmt)
+    end_dt = _parse_utc_dt(e_gmt)
+    tz_offset: datetime.timedelta | None = None
+    if start_dt is not None:
+        sl_naive = _parse_local_dt(s_loc)
+        if sl_naive is not None:
+            mins = int(round((sl_naive - start_dt.replace(tzinfo=None)).total_seconds() / 60.0))
+            if -14 * 60 <= mins <= 14 * 60:
+                tz_offset = datetime.timedelta(minutes=mins)
+
+    hr_first: float | None = None
+    hr_second: float | None = None
+    hr_min_local = ""
+
+    raw_sleep_hr = sleep.get("sleepHeartRate")
+    if isinstance(raw_sleep_hr, list) and start_dt is not None and end_dt is not None:
+        start_ms = int(start_dt.timestamp() * 1000)
+        end_ms = int(end_dt.timestamp() * 1000)
+        mid_ms = (start_ms + end_ms) // 2
+        samples: list[tuple[int, float]] = []
+        for entry in raw_sleep_hr:
+            if not isinstance(entry, dict):
+                continue
+            ts = entry.get("startGMT")
+            val = _num(entry.get("value"))
+            if isinstance(ts, (int, float)) and val is not None and val > 0:
+                ts_int = int(ts)
+                if start_ms <= ts_int <= end_ms:
+                    samples.append((ts_int, val))
+        if samples:
+            h1 = [v for ts, v in samples if ts <= mid_ms]
+            h2 = [v for ts, v in samples if ts > mid_ms]
+            if h1:
+                hr_first = round(sum(h1) / len(h1), 1)
+            if h2:
+                hr_second = round(sum(h2) / len(h2), 1)
+            min_ts, _ = min(samples, key=lambda pair: (pair[1], pair[0]))
+            _, hr_min_local = _pair_utc_and_local(min_ts, None, default_tz, offset_override=tz_offset)
+
+    final_90m_rem: float | None = None
+    wake_bouts: int | None = None
+    levels = [lv for lv in _as_list(sleep.get("sleepLevels")) if isinstance(lv, dict)]
+    if levels and end_dt is not None:
+        win_start = end_dt - datetime.timedelta(minutes=90)
+        rem_secs = 0.0
+        wake_runs: list[tuple[datetime.datetime, datetime.datetime]] = []
+        cur_w_start: datetime.datetime | None = None
+        cur_w_end: datetime.datetime | None = None
+
+        parsed_levels: list[tuple[datetime.datetime, datetime.datetime, float]] = []
+        for lv in levels:
+            lv_s = _parse_utc_dt(lv.get("startGMT"))
+            lv_e = _parse_utc_dt(lv.get("endGMT"))
+            act_lv = _num(lv.get("activityLevel"))
+            if lv_s is not None and lv_e is not None and lv_e > lv_s and act_lv is not None:
+                parsed_levels.append((lv_s, lv_e, act_lv))
+        parsed_levels.sort(key=lambda item: item[0])
+
+        for lv_s, lv_e, act_lv in parsed_levels:
+            if abs(act_lv - 2.0) < 0.01:
+                ov_s = max(lv_s, win_start)
+                ov_e = min(lv_e, end_dt)
+                if ov_e > ov_s:
+                    rem_secs += (ov_e - ov_s).total_seconds()
+            if abs(act_lv - 3.0) < 0.01:
+                if cur_w_end is not None and abs((lv_s - cur_w_end).total_seconds()) <= 5.0:
+                    cur_w_end = lv_e
+                else:
+                    if cur_w_start is not None and cur_w_end is not None:
+                        wake_runs.append((cur_w_start, cur_w_end))
+                    cur_w_start, cur_w_end = lv_s, lv_e
+            else:
+                if cur_w_start is not None and cur_w_end is not None:
+                    wake_runs.append((cur_w_start, cur_w_end))
+                    cur_w_start, cur_w_end = None, None
+        if cur_w_start is not None and cur_w_end is not None:
+            wake_runs.append((cur_w_start, cur_w_end))
+
+        final_90m_rem = round(rem_secs / 60.0, 1)
+        interior_wakes = 0
+        for ws, we in wake_runs:
+            # Exclude terminal awake padding running all the way to sleep_end
+            if we >= end_dt - datetime.timedelta(seconds=5):
+                continue
+            if (we - ws).total_seconds() >= 120.0:
+                interior_wakes += 1
+        wake_bouts = interior_wakes
+    else:
+        raw_awake_cnt = _non_neg(sleep_dto.get("awakeCount"), 0)
+        if raw_awake_cnt is not None:
+            wake_bouts = int(raw_awake_cnt)
+
+    return {
+        "sleep_start_utc": start_utc,
+        "sleep_end_utc": end_utc,
+        "sleep_start_local": start_local,
+        "sleep_end_local": end_local,
+        "sleep_hr_first_half_avg": hr_first,
+        "sleep_hr_second_half_avg": hr_second,
+        "sleep_hr_min_time_local": hr_min_local,
+        "final_90m_rem_min": final_90m_rem,
+        "wake_bouts_count": wake_bouts,
+    }
+
+
+def _apply_quality_flags_and_sanitize(
+    row: dict[str, Any],
+    *,
+    is_per_day: bool,
+    summary: dict[str, Any] | None = None,
+    hr: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Detect sensor-off, provisional RHR, and unworn ghost-sleep anomalies."""
+    flags = set(_parse_flags(row.get("data_quality_flags")))
+    sleep_h = _num(row.get("sleep_hours"))
+    sleep_avg_hr = _num(row.get("sleep_avg_hr"))
+    hrv = _num(row.get("hrv_last_night_ms"))
+    sleep_score = _num(row.get("sleep_score"))
+    steps = _num(row.get("steps")) or 0.0
+    deep_m = _num(row.get("deep_min")) or 0.0
+    light_m = _num(row.get("light_min")) or 0.0
+    rem_m = _num(row.get("rem_min")) or 0.0
+    awake_m = _num(row.get("awake_min")) or 0.0
+
+    # UNWORN_GHOST_SLEEP: timer-based sleep with zero HR/HRV/score and unworn stage signature
+    if (
+        sleep_h is not None
+        and sleep_avg_hr is None
+        and hrv is None
+        and sleep_score is None
+    ):
+        total_m = max(sleep_h * 60.0, 1.0)
+        single_stage_dominant = (
+            rem_m == 0.0
+            and awake_m == 0.0
+            and (deep_m == 0.0 or light_m == 0.0 or max(deep_m, light_m) >= 0.9 * total_m)
+        )
+        if steps == 0.0 or (steps < 100.0 and sleep_h >= 9.5 and single_stage_dominant):
+            flags.add("UNWORN_GHOST_SLEEP")
+            for col in (
+                "sleep_hours",
+                "deep_min",
+                "light_min",
+                "rem_min",
+                "awake_min",
+                "sleep_hr_first_half_avg",
+                "sleep_hr_second_half_avg",
+                "final_90m_rem_min",
+                "wake_bouts_count",
+            ):
+                row[col] = None
+            for col in (
+                "sleep_start_utc",
+                "sleep_end_utc",
+                "sleep_start_local",
+                "sleep_end_local",
+                "sleep_hr_min_time_local",
+            ):
+                row[col] = ""
+            sleep_h = None
+
+    if is_per_day:
+        sum_d = summary or {}
+        hr_d = hr or {}
+        meas_awake = _num(sum_d.get("measurableAwakeDuration"))
+        meas_asleep = _num(sum_d.get("measurableAsleepDuration"))
+        if (
+            sleep_h is None
+            and hrv is None
+            and (meas_asleep == 0.0 or row.get("body_battery_wake") is None)
+            and (steps > 500.0 or (meas_awake is not None and meas_awake > 0.0))
+        ):
+            flags.add("SENSOR_OFF_OVERNIGHT")
+
+        if row.get("resting_hr") is not None and sleep_h is None:
+            hr_cov_hours: float | None = None
+            if meas_awake is not None or meas_asleep is not None:
+                hr_cov_hours = ((meas_awake or 0.0) + (meas_asleep or 0.0)) / 3600.0
+            else:
+                sample_cnt = _extract_hr_sample_count(hr_d)
+                if sample_cnt > 0:
+                    hr_cov_hours = (sample_cnt * 2.0) / 60.0
+            if (hr_cov_hours is not None and hr_cov_hours < 6.0) or (
+                "SENSOR_OFF_OVERNIGHT" in flags
+            ):
+                flags.add("PROVISIONAL_RHR")
+
+    row["data_quality_flags"] = _format_flags(flags)
+    return row
+
+
 def _flatten_daily_record(
     record: dict[str, Any],
     auto_stats_by_date: dict[str, tuple[int, float]],
+    default_tz: ZoneInfo | None = None,
 ) -> dict[str, Any]:
     """Flatten one cached raw daily JSON record into a daily_health.csv row."""
+    tz = default_tz or ZoneInfo(DEFAULT_TIMEZONE)
     date_str = str(record.get("date") or "")
     dh = _as_dict(record.get("daily_health"))
     summary = _as_dict(dh.get("summary"))
@@ -738,85 +1384,88 @@ def _flatten_daily_record(
     hill = _as_dict(tm.get("hill_score"))
 
     auto_cnt, auto_min = auto_stats_by_date.get(date_str, (0, 0.0))
+    rt_min = _non_neg(readiness.get("recoveryTime"), 0)
+    rt_hours = _minutes_to_hours(rt_min) if rt_min is not None else None
+    sleep_arch = _compute_sleep_architecture(sleep, sleep_dto, tz)
 
-    return {
+    row: dict[str, Any] = {
         "date": date_str,
-        "steps": _round_num(summary.get("totalSteps"), 0),
-        "step_goal": _round_num(summary.get("dailyStepGoal"), 0),
-        "distance_km": _safe_div(summary.get("totalDistanceMeters"), 1000.0, 2),
-        "floors_ascended": _round_num(summary.get("floorsAscended"), 1),
-        "calories_total": _round_num(summary.get("totalKilocalories"), 0),
-        "calories_active": _round_num(summary.get("activeKilocalories"), 0),
-        "calories_bmr": _round_num(summary.get("bmrKilocalories"), 0),
-        "moderate_intensity_min": _round_num(
+        "steps": _non_neg(summary.get("totalSteps"), 0),
+        "step_goal": _pos(summary.get("dailyStepGoal"), 0),
+        "distance_km": _safe_div_non_neg(summary.get("totalDistanceMeters"), 1000.0, 2),
+        "floors_ascended": _non_neg(summary.get("floorsAscended"), 1),
+        "calories_total": _non_neg(summary.get("totalKilocalories"), 0),
+        "calories_active": _non_neg(summary.get("activeKilocalories"), 0),
+        "calories_bmr": _non_neg(summary.get("bmrKilocalories"), 0),
+        "moderate_intensity_min": _non_neg(
             summary.get("moderateIntensityMinutes"), 0
         ),
-        "vigorous_intensity_min": _round_num(
+        "vigorous_intensity_min": _non_neg(
             summary.get("vigorousIntensityMinutes"), 0
         ),
-        "resting_hr": _round_num(
+        "resting_hr": _pos(
             _first_present(summary.get("restingHeartRate"), hr.get("restingHeartRate")),
             0,
         ),
-        "min_hr": _round_num(
+        "min_hr": _pos(
             _first_present(summary.get("minHeartRate"), hr.get("minHeartRate")), 0
         ),
-        "max_hr": _round_num(
+        "max_hr": _pos(
             _first_present(summary.get("maxHeartRate"), hr.get("maxHeartRate")), 0
         ),
-        "rhr_7d_avg": _round_num(
+        "rhr_7d_avg": _pos(
             _first_present(
                 summary.get("lastSevenDaysAvgRestingHeartRate"),
                 hr.get("lastSevenDaysAvgRestingHeartRate"),
             ),
             0,
         ),
-        "stress_avg": _round_num(
+        "stress_avg": _non_neg(
             _first_present(
                 summary.get("averageStressLevel"), stress.get("avgStressLevel")
             ),
             0,
         ),
-        "stress_max": _round_num(
+        "stress_max": _non_neg(
             _first_present(summary.get("maxStressLevel"), stress.get("maxStressLevel")),
             0,
         ),
-        "stress_rest_min": _safe_div(summary.get("restStressDuration"), 60.0, 1),
-        "stress_low_min": _safe_div(summary.get("lowStressDuration"), 60.0, 1),
-        "stress_med_min": _safe_div(summary.get("mediumStressDuration"), 60.0, 1),
-        "stress_high_min": _safe_div(summary.get("highStressDuration"), 60.0, 1),
-        "body_battery_high": _round_num(summary.get("bodyBatteryHighestValue"), 0),
-        "body_battery_low": _round_num(summary.get("bodyBatteryLowestValue"), 0),
-        "body_battery_charged": _round_num(
+        "stress_rest_min": _safe_div_non_neg(summary.get("restStressDuration"), 60.0, 1),
+        "stress_low_min": _safe_div_non_neg(summary.get("lowStressDuration"), 60.0, 1),
+        "stress_med_min": _safe_div_non_neg(summary.get("mediumStressDuration"), 60.0, 1),
+        "stress_high_min": _safe_div_non_neg(summary.get("highStressDuration"), 60.0, 1),
+        "body_battery_high": _non_neg(summary.get("bodyBatteryHighestValue"), 0),
+        "body_battery_low": _non_neg(summary.get("bodyBatteryLowestValue"), 0),
+        "body_battery_charged": _non_neg(
             _first_present(summary.get("bodyBatteryChargedValue"), bb.get("charged")),
             0,
         ),
-        "body_battery_drained": _round_num(
+        "body_battery_drained": _non_neg(
             _first_present(summary.get("bodyBatteryDrainedValue"), bb.get("drained")),
             0,
         ),
-        "body_battery_wake": _round_num(summary.get("bodyBatteryAtWakeTime"), 0),
+        "body_battery_wake": _non_neg(summary.get("bodyBatteryAtWakeTime"), 0),
         "body_battery_sleep_gain": _round_num(
             _first_present(
                 summary.get("bodyBatteryDuringSleep"), sleep.get("bodyBatteryChange")
             ),
             0,
         ),
-        "resp_waking_avg": _round_num(
+        "resp_waking_avg": _pos(
             _first_present(
                 summary.get("avgWakingRespirationValue"),
                 resp.get("avgWakingRespirationValue"),
             ),
             1,
         ),
-        "resp_sleep_avg": _round_num(
+        "resp_sleep_avg": _pos(
             _first_present(
                 resp.get("avgSleepRespirationValue"),
                 sleep_dto.get("averageRespirationValue"),
             ),
             1,
         ),
-        "spo2_avg": _round_num(
+        "spo2_avg": _pos(
             _first_present(
                 summary.get("averageSpo2"),
                 spo2.get("averageSpO2"),
@@ -824,56 +1473,77 @@ def _flatten_daily_record(
             ),
             1,
         ),
-        "spo2_low": _round_num(
+        "spo2_low": _pos(
             _first_present(summary.get("lowestSpo2"), spo2.get("lowestSpO2")), 1
         ),
-        "sleep_hours": _safe_div(sleep_dto.get("sleepTimeSeconds"), 3600.0, 2),
-        "deep_min": _safe_div(sleep_dto.get("deepSleepSeconds"), 60.0, 1),
-        "light_min": _safe_div(sleep_dto.get("lightSleepSeconds"), 60.0, 1),
-        "rem_min": _safe_div(sleep_dto.get("remSleepSeconds"), 60.0, 1),
-        "awake_min": _safe_div(sleep_dto.get("awakeSleepSeconds"), 60.0, 1),
-        "sleep_score": _round_num(sleep_overall.get("value"), 0),
+        "sleep_start_utc": sleep_arch["sleep_start_utc"],
+        "sleep_end_utc": sleep_arch["sleep_end_utc"],
+        "sleep_start_local": sleep_arch["sleep_start_local"],
+        "sleep_end_local": sleep_arch["sleep_end_local"],
+        "sleep_hours": _safe_div_pos(sleep_dto.get("sleepTimeSeconds"), 3600.0, 2),
+        "deep_min": _safe_div_non_neg(sleep_dto.get("deepSleepSeconds"), 60.0, 1),
+        "light_min": _safe_div_non_neg(sleep_dto.get("lightSleepSeconds"), 60.0, 1),
+        "rem_min": _safe_div_non_neg(sleep_dto.get("remSleepSeconds"), 60.0, 1),
+        "awake_min": _safe_div_non_neg(sleep_dto.get("awakeSleepSeconds"), 60.0, 1),
+        "sleep_score": _pos(sleep_overall.get("value"), 0),
         "sleep_qualifier": sleep_overall.get("qualifierKey") or "",
-        "sleep_avg_hr": _round_num(sleep_dto.get("avgHeartRate"), 0),
-        "sleep_avg_stress": _round_num(sleep_dto.get("avgSleepStress"), 1),
-        "sleep_need_min": _round_num(sleep_need.get("actual"), 0),
-        "hrv_last_night_ms": _round_num(
+        "sleep_avg_hr": _pos(sleep_dto.get("avgHeartRate"), 0),
+        "sleep_hr_first_half_avg": sleep_arch["sleep_hr_first_half_avg"],
+        "sleep_hr_second_half_avg": sleep_arch["sleep_hr_second_half_avg"],
+        "sleep_hr_min_time_local": sleep_arch["sleep_hr_min_time_local"],
+        "final_90m_rem_min": sleep_arch["final_90m_rem_min"],
+        "wake_bouts_count": sleep_arch["wake_bouts_count"],
+        "sleep_avg_stress": _non_neg(sleep_dto.get("avgSleepStress"), 1),
+        "sleep_need_min": _pos(sleep_need.get("actual"), 0),
+        "hrv_last_night_ms": _pos(
             _first_present(
                 hrv_summary.get("lastNightAvg"), sleep.get("avgOvernightHrv")
             ),
             0,
         ),
-        "hrv_weekly_avg_ms": _round_num(hrv_summary.get("weeklyAvg"), 0),
-        "hrv_5min_high_ms": _round_num(hrv_summary.get("lastNight5MinHigh"), 0),
+        "hrv_weekly_avg_ms": _pos(hrv_summary.get("weeklyAvg"), 0),
+        "hrv_5min_high_ms": _pos(hrv_summary.get("lastNight5MinHigh"), 0),
         "hrv_status": _first_present(
             hrv_summary.get("status"), sleep.get("hrvStatus"), ""
         ),
-        "hrv_baseline_low": _round_num(hrv_baseline.get("balancedLow"), 0),
-        "hrv_baseline_high": _round_num(hrv_baseline.get("balancedUpper"), 0),
-        "training_readiness_score": _round_num(readiness.get("score"), 0),
+        "hrv_baseline_low": _pos(hrv_baseline.get("balancedLow"), 0),
+        "hrv_baseline_high": _pos(hrv_baseline.get("balancedUpper"), 0),
+        "training_readiness_score": _non_neg(readiness.get("score"), 0),
         "training_readiness_level": readiness.get("level") or "",
-        "recovery_time": _round_num(readiness.get("recoveryTime"), 0),
+        "recovery_time_min": rt_min,
+        "recovery_time_hours": rt_hours,
         "training_status": latest_ts.get("trainingStatusFeedbackPhrase") or "",
         "load_balance_feedback": load_bal.get("trainingBalanceFeedbackPhrase") or "",
-        "acute_load": _round_num(
+        "acute_load": _non_neg(
             _first_present(
                 acwr_dto.get("dailyTrainingLoadAcute"), readiness.get("acuteLoad")
             ),
             1,
         ),
-        "chronic_load": _round_num(acwr_dto.get("dailyTrainingLoadChronic"), 1),
-        "acwr": _round_num(acwr_dto.get("dailyAcuteChronicWorkloadRatio"), 2),
+        "chronic_load": _non_neg(acwr_dto.get("dailyTrainingLoadChronic"), 1),
+        "acwr": _non_neg(acwr_dto.get("dailyAcuteChronicWorkloadRatio"), 2),
         "acwr_status": acwr_dto.get("acwrStatus") or "",
-        "vo2_max": _extract_vo2_max(ts_root, tm.get("max_metrics")),
-        "endurance_score": _round_num(endurance.get("overallScore"), 0),
-        "hill_score": _round_num(hill.get("overallScore"), 0),
+        "vo2_max": _pos(_extract_vo2_max(ts_root, tm.get("max_metrics")), 1),
+        "endurance_score": _pos(endurance.get("overallScore"), 0),
+        "hill_score": _pos(hill.get("overallScore"), 0),
         "auto_activity_count": auto_cnt,
         "auto_activity_min": round(auto_min, 1),
+        "fasted_weight_7d_ewma_kg": None,
+        "data_quality_flags": "[]",
     }
+    return _apply_quality_flags_and_sanitize(row, is_per_day=True, summary=summary, hr=hr)
+
+
+def _fmt_weight_tag(weight_kg: float | None) -> str:
+    if weight_kg is None or weight_kg <= 0:
+        return ""
+    if abs(weight_kg - round(weight_kg)) < 0.01:
+        return f"@{int(round(weight_kg))}kg"
+    return f"@{weight_kg:.1f}kg"
 
 
 def _format_strength_summary(sets: Any) -> str:
-    """Format summarizedExerciseSets into compact 'CATEGORY:SxR; ...' text."""
+    """Format summarizedExerciseSets into compact 'CATEGORY:SxR@Wkg; ...' text."""
     parts: list[str] = []
     for entry in _as_list(sets):
         if not isinstance(entry, dict):
@@ -883,12 +1553,49 @@ def _format_strength_summary(sets: Any) -> str:
             continue
         set_count = _round_num(entry.get("sets"), 0)
         reps = _round_num(entry.get("reps"), 0)
+        raw_max_w = _num(entry.get("maxWeight"))
+        w_kg = (raw_max_w / 1000.0) if raw_max_w and raw_max_w > 0 else None
+        w_tag = _fmt_weight_tag(w_kg)
         if set_count is not None and reps is not None:
-            parts.append(f"{category}:{set_count}x{reps}")
+            parts.append(f"{category}:{set_count}x{reps}{w_tag}")
         elif reps is not None:
-            parts.append(f"{category}:{reps}reps")
+            parts.append(f"{category}:{reps}reps{w_tag}")
         else:
-            parts.append(category)
+            parts.append(f"{category}{w_tag}")
+    return "; ".join(parts)
+
+
+def _is_ghost_active_set(ex_set: dict[str, Any]) -> bool:
+    """Return True for trailing 0-rep <5.0s ACTIVE sets created when stopping a timer."""
+    if str(ex_set.get("setType") or "").upper() != "ACTIVE":
+        return False
+    reps = _num(ex_set.get("repetitionCount")) or 0.0
+    dur = _num(ex_set.get("duration")) or 0.0
+    return reps == 0.0 and dur < 5.0
+
+
+def _build_strength_summary_from_sets(cleaned_active_sets: list[dict[str, Any]]) -> str:
+    """Build compact strength_summary preserving exercise name, reps, and load."""
+    groups: list[tuple[str, int | None, float | None, int]] = []
+    for s in cleaned_active_sets:
+        sub = str(s.get("sub_category") or "").strip()
+        cat = str(s.get("category") or "").strip()
+        label = sub if (sub and sub != "UNKNOWN") else (cat or "UNKNOWN")
+        reps_v = int(s["reps"]) if s.get("reps") is not None else None
+        w_raw = _num(s.get("weight_kg"))
+        w_v = round(w_raw, 1) if (w_raw is not None and w_raw > 0) else None
+        if groups and groups[-1][0] == label and groups[-1][1] == reps_v and groups[-1][2] == w_v:
+            prev = groups[-1]
+            groups[-1] = (prev[0], prev[1], prev[2], prev[3] + 1)
+        else:
+            groups.append((label, reps_v, w_v, 1))
+    parts: list[str] = []
+    for label, reps_v, w_v, cnt in groups:
+        w_tag = _fmt_weight_tag(w_v)
+        if reps_v is not None:
+            parts.append(f"{label}:{cnt}x{reps_v}{w_tag}")
+        else:
+            parts.append(f"{label}:{cnt}sets{w_tag}")
     return "; ".join(parts)
 
 
@@ -920,14 +1627,54 @@ def _compute_aerobic_decoupling(
     return round(((ef1 - ef2) / ef1) * 100.0, 1)
 
 
+def _fallback_strength_metrics(sets: Any) -> dict[str, Any]:
+    """Compute fallback strength metrics from summarizedExerciseSets."""
+    items = [s for s in _as_list(sets) if isinstance(s, dict)]
+    if not items:
+        return {
+            "working_sets": None,
+            "total_reps": None,
+            "tonnage_kg": None,
+            "work_to_rest_ratio": None,
+        }
+    total_sets = 0
+    total_reps = 0
+    tonnage_kg = 0.0
+    has_vol = False
+    for entry in items:
+        sc = _non_neg(entry.get("sets"), 0)
+        rp = _non_neg(entry.get("reps"), 0)
+        vol = _non_neg(entry.get("volume"))
+        if sc is not None:
+            total_sets += int(sc)
+        if rp is not None:
+            total_reps += int(rp)
+        if vol is not None and vol > 0:
+            tonnage_kg += float(vol) / 1000.0
+            has_vol = True
+    return {
+        "working_sets": total_sets if total_sets > 0 else None,
+        "total_reps": total_reps if total_reps > 0 else None,
+        "tonnage_kg": round(tonnage_kg, 1) if has_vol else None,
+        "work_to_rest_ratio": None,
+    }
+
+
 def _flatten_activity(
     activity: dict[str, Any],
     decoupling_by_id: dict[str, float] | None = None,
     weather_by_id: dict[str, dict[str, Any]] | None = None,
+    strength_metrics_by_id: dict[str, dict[str, Any]] | None = None,
+    default_tz: ZoneInfo | None = None,
 ) -> dict[str, Any]:
     """Flatten one Garmin recorded activity JSON object into an activities.csv row."""
-    start_local = str(activity.get("startTimeLocal") or "")
-    date_part = start_local[:10] if len(start_local) >= 10 else ""
+    tz = default_tz or ZoneInfo(DEFAULT_TIMEZONE)
+    start_local_raw = activity.get("startTimeLocal")
+    start_gmt_raw = activity.get("startTimeGMT")
+    if start_gmt_raw is None and activity.get("beginTimestamp"):
+        start_gmt_raw = activity.get("beginTimestamp")
+    start_utc, start_local = _pair_utc_and_local(start_gmt_raw, start_local_raw, tz)
+    date_part = (start_local or str(start_local_raw or ""))[:10]
     act_type_obj = activity.get("activityType")
     if isinstance(act_type_obj, dict):
         act_type = str(act_type_obj.get("typeKey") or "")
@@ -946,11 +1693,28 @@ def _flatten_activity(
     aid_str = str(act_id) if act_id is not None else ""
     decoupling = decoupling_by_id.get(aid_str) if decoupling_by_id and aid_str else None
     w = (weather_by_id.get(aid_str) if weather_by_id and aid_str else None) or {}
+    sm = (strength_metrics_by_id.get(aid_str) if strength_metrics_by_id and aid_str else None)
+    if sm:
+        strength_summary = str(sm.get("strength_summary") or "") or _format_strength_summary(
+            activity.get("summarizedExerciseSets")
+        )
+        working_sets = sm.get("working_sets")
+        total_reps = sm.get("total_reps")
+        tonnage_kg = sm.get("tonnage_kg")
+        work_to_rest_ratio = sm.get("work_to_rest_ratio")
+    else:
+        strength_summary = _format_strength_summary(activity.get("summarizedExerciseSets"))
+        fb = _fallback_strength_metrics(activity.get("summarizedExerciseSets"))
+        working_sets = fb["working_sets"]
+        total_reps = fb["total_reps"]
+        tonnage_kg = fb["tonnage_kg"]
+        work_to_rest_ratio = fb["work_to_rest_ratio"]
 
     return {
         "activity_id": aid_str,
         "source": "recorded",
         "date": date_part,
+        "start_time_utc": start_utc,
         "start_time_local": start_local,
         "name": activity.get("activityName") or "",
         "type": act_type,
@@ -962,27 +1726,29 @@ def _flatten_activity(
         ),
         "avg_pace_min_per_km": pace,
         "calories": _round_num(activity.get("calories"), 0),
-        "avg_hr": _round_num(activity.get("averageHR"), 0),
-        "max_hr": _round_num(activity.get("maxHR"), 0),
+        "avg_hr": _pos(activity.get("averageHR"), 0),
+        "max_hr": _pos(activity.get("maxHR"), 0),
         "elevation_gain_m": _round_num(activity.get("elevationGain"), 1),
         "aerobic_te": _round_num(activity.get("aerobicTrainingEffect"), 1),
         "anaerobic_te": _round_num(activity.get("anaerobicTrainingEffect"), 1),
         "training_load": _round_num(activity.get("activityTrainingLoad"), 1),
         "aerobic_decoupling_pct": decoupling,
         "te_label": activity.get("trainingEffectLabel") or "",
-        "vo2_max": _round_num(activity.get("vO2MaxValue"), 1),
-        "steps": _round_num(activity.get("steps"), 0),
-        "moderate_min": _round_num(activity.get("moderateIntensityMinutes"), 0),
-        "vigorous_min": _round_num(activity.get("vigorousIntensityMinutes"), 0),
+        "vo2_max": _pos(activity.get("vO2MaxValue"), 1),
+        "steps": _non_neg(activity.get("steps"), 0),
+        "moderate_min": _non_neg(activity.get("moderateIntensityMinutes"), 0),
+        "vigorous_min": _non_neg(activity.get("vigorousIntensityMinutes"), 0),
         "body_battery_diff": _round_num(activity.get("differenceBodyBattery"), 0),
-        "hr_z1_min": _safe_div(activity.get("hrTimeInZone_1"), 60.0, 1),
-        "hr_z2_min": _safe_div(activity.get("hrTimeInZone_2"), 60.0, 1),
-        "hr_z3_min": _safe_div(activity.get("hrTimeInZone_3"), 60.0, 1),
-        "hr_z4_min": _safe_div(activity.get("hrTimeInZone_4"), 60.0, 1),
-        "hr_z5_min": _safe_div(activity.get("hrTimeInZone_5"), 60.0, 1),
-        "strength_summary": _format_strength_summary(
-            activity.get("summarizedExerciseSets")
-        ),
+        "hr_z1_min": _safe_div_non_neg(activity.get("hrTimeInZone_1"), 60.0, 1),
+        "hr_z2_min": _safe_div_non_neg(activity.get("hrTimeInZone_2"), 60.0, 1),
+        "hr_z3_min": _safe_div_non_neg(activity.get("hrTimeInZone_3"), 60.0, 1),
+        "hr_z4_min": _safe_div_non_neg(activity.get("hrTimeInZone_4"), 60.0, 1),
+        "hr_z5_min": _safe_div_non_neg(activity.get("hrTimeInZone_5"), 60.0, 1),
+        "strength_summary": strength_summary,
+        "working_sets": working_sets,
+        "total_reps": total_reps,
+        "tonnage_kg": tonnage_kg,
+        "work_to_rest_ratio": work_to_rest_ratio,
         "weather_temp_c": w.get("temp_c"),
         "weather_feels_like_c": w.get("feels_like_c"),
         "weather_humidity_pct": w.get("humidity_pct"),
@@ -1005,11 +1771,34 @@ def _recorded_intervals(
     return intervals
 
 
+def _recorded_intervals_utc(
+    raw_activities: list[dict[str, Any]],
+    default_tz: ZoneInfo,
+) -> list[tuple[datetime.datetime, datetime.datetime]]:
+    """Build [start, end] aware UTC datetime intervals for all recorded activities."""
+    intervals: list[tuple[datetime.datetime, datetime.datetime]] = []
+    for act in raw_activities:
+        s_utc_str, _ = _pair_utc_and_local(
+            act.get("startTimeGMT") or act.get("beginTimestamp"),
+            act.get("startTimeLocal"),
+            default_tz,
+        )
+        start_dt = _parse_utc_dt(s_utc_str)
+        if start_dt is None:
+            continue
+        dur_s = _num(act.get("elapsedDuration")) or _num(act.get("duration")) or 60.0
+        end_dt = start_dt + datetime.timedelta(seconds=max(dur_s, 60.0))
+        intervals.append((start_dt, end_dt))
+    return intervals
+
+
 def _extract_unrecorded_auto_events(
     daily_records: list[dict[str, Any]],
     raw_activities: list[dict[str, Any]],
+    default_tz: ZoneInfo | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, tuple[int, float]], list[dict[str, Any]]]:
     """Extract all Move IQ events (with overlap flag) plus unrecorded activity rows and daily totals."""
+    tz = default_tz or ZoneInfo(DEFAULT_TIMEZONE)
     rec_intervals = _recorded_intervals(raw_activities)
     seen_events: set[tuple[str, str, str]] = set()
     auto_rows: list[dict[str, Any]] = []
@@ -1052,39 +1841,42 @@ def _extract_unrecorded_auto_events(
             date_str = str(ev.get("calendarDate") or start_raw[:10] or "")
             eff_type = act_sub or act_main or "other"
             display_type = eff_type.replace("_", " ").title()
-            start_local_fmt = (
-                start_dt.strftime("%Y-%m-%d %H:%M:%S")
-                if start_dt is not None
-                else start_raw.replace("T", " ").split(".", 1)[0]
+            start_utc, start_local_iso = _pair_utc_and_local(
+                ev.get("startTimestampGMT"), start_raw, tz
             )
-            end_raw = str(ev.get("endTimestampLocal") or "")
-            end_local_fmt = (
-                end_dt.strftime("%Y-%m-%d %H:%M:%S")
-                if end_dt is not None
-                else end_raw.replace("T", " ").split(".", 1)[0]
-            )
+            end_gmt_raw = ev.get("endTimestampGMT")
+            end_local_raw = ev.get("endTimestampLocal")
+            if end_gmt_raw is None and start_utc and dur_min is not None:
+                s_utc_dt = _parse_utc_dt(start_utc)
+                if s_utc_dt is not None:
+                    end_gmt_raw = _format_utc_z(
+                        s_utc_dt + datetime.timedelta(minutes=max(dur_min, 1.0))
+                    )
+            if end_local_raw is None and end_dt is not None:
+                end_local_raw = end_dt.strftime("%Y-%m-%d %H:%M:%S")
+            end_utc, end_local_iso = _pair_utc_and_local(end_gmt_raw, end_local_raw, tz)
             start_compact = (
                 start_dt.strftime("%Y%m%dT%H%M%S")
                 if start_dt is not None
                 else re.sub(r"[^0-9T]", "", start_raw)[:15]
             )
             dur_val = round(dur_min, 1) if dur_min is not None else None
-            mod_min = _round_num(ev.get("moderateIntensityMinutes"), 0)
-            vig_min = _round_num(ev.get("vigorousIntensityMinutes"), 0)
-            avg_hr = _round_num(ev.get("avg_hr"), 0)
-            max_hr = _round_num(ev.get("max_hr"), 0)
+            mod_min = _non_neg(ev.get("moderateIntensityMinutes"), 0)
+            vig_min = _non_neg(ev.get("vigorousIntensityMinutes"), 0)
+            avg_hr = _pos(ev.get("avg_hr"), 0)
+            max_hr = _pos(ev.get("max_hr"), 0)
             bb_diff = _round_num(ev.get("body_battery_diff"), 0)
-            hr_samples = _round_num(ev.get("hr_samples"), 0)
+            hr_samples = _non_neg(ev.get("hr_samples"), 0)
             event_id = f"auto_{start_compact}_{eff_type}"
 
             all_move_iq_rows.append(
                 {
                     "event_id": event_id,
                     "date": date_str,
-                    "start_time_local": start_local_fmt,
-                    "end_time_local": end_local_fmt,
-                    "start_time_gmt": str(ev.get("startTimestampGMT") or "").split(".", 1)[0],
-                    "end_time_gmt": str(ev.get("endTimestampGMT") or "").split(".", 1)[0],
+                    "start_time_utc": start_utc,
+                    "end_time_utc": end_utc,
+                    "start_time_local": start_local_iso,
+                    "end_time_local": end_local_iso,
                     "activity_type": act_main,
                     "activity_sub_type": act_sub,
                     "duration_min": dur_val,
@@ -1106,7 +1898,8 @@ def _extract_unrecorded_auto_events(
                     "activity_id": event_id,
                     "source": "auto_detected",
                     "date": date_str,
-                    "start_time_local": start_local_fmt,
+                    "start_time_utc": start_utc,
+                    "start_time_local": start_local_iso,
                     "name": f"Auto-detected {display_type}",
                     "type": eff_type,
                     "distance_km": None,
@@ -1134,6 +1927,10 @@ def _extract_unrecorded_auto_events(
                     "hr_z4_min": None,
                     "hr_z5_min": None,
                     "strength_summary": "",
+                    "working_sets": None,
+                    "total_reps": None,
+                    "tonnage_kg": None,
+                    "work_to_rest_ratio": None,
                     "weather_temp_c": None,
                     "weather_feels_like_c": None,
                     "weather_humidity_pct": None,
@@ -1155,53 +1952,227 @@ def _extract_unrecorded_auto_events(
     return auto_rows, daily_stats, all_move_iq_rows
 
 
-def _flatten_weigh_in(entry: dict[str, Any]) -> dict[str, Any]:
-    """Flatten one Garmin weigh-in/body composition entry (grams -> kg)."""
+def _flatten_weigh_in(
+    entry: dict[str, Any],
+    default_tz: ZoneInfo | None = None,
+) -> dict[str, Any]:
+    """Flatten one Garmin weigh-in/body composition entry (grams -> kg, sanitize 0.0 sentinels)."""
+    tz = default_tz or ZoneInfo(DEFAULT_TIMEZONE)
     date_str = str(entry.get("calendarDate") or "")
-    ts_gmt = entry.get("timestampGMT") or entry.get("date")
-    ts_iso = ""
-    if isinstance(ts_gmt, (int, float)) and ts_gmt > 0:
-        ts_iso = datetime.datetime.fromtimestamp(
-            ts_gmt / 1000.0, tz=datetime.timezone.utc
-        ).strftime("%Y-%m-%dT%H:%M:%SZ")
-    elif isinstance(ts_gmt, str):
-        ts_iso = ts_gmt
+    ts_gmt = entry.get("timestampGMT")
+    ts_date_local = entry.get("date")
+    ts_utc, ts_local = _pair_utc_and_local(
+        ts_gmt if ts_gmt is not None else ts_date_local,
+        None,
+        tz,
+    )
 
     return {
         "date": date_str,
-        "timestamp_gmt": ts_iso,
-        "weight_kg": _safe_div(entry.get("weight"), 1000.0, 2),
-        "bmi": _round_num(entry.get("bmi"), 1),
-        "body_fat_pct": _round_num(entry.get("bodyFat"), 1),
-        "body_water_pct": _round_num(entry.get("bodyWater"), 1),
-        "muscle_mass_kg": _safe_div(entry.get("muscleMass"), 1000.0, 2),
-        "bone_mass_kg": _safe_div(entry.get("boneMass"), 1000.0, 2),
-        "visceral_fat": _round_num(entry.get("visceralFat"), 1),
-        "metabolic_age": _round_num(entry.get("metabolicAge"), 0),
-        "source": entry.get("sourceType") or "",
+        "timestamp_utc": ts_utc,
+        "timestamp_local": ts_local,
+        "weight_kg": _safe_div_pos(entry.get("weight"), 1000.0, 2),
+        "bmi": _pos(entry.get("bmi"), 1),
+        "body_fat_pct": _pos(entry.get("bodyFat"), 1),
+        "body_water_pct": _pos(entry.get("bodyWater"), 1),
+        "muscle_mass_kg": _safe_div_pos(entry.get("muscleMass"), 1000.0, 2),
+        "bone_mass_kg": _safe_div_pos(entry.get("boneMass"), 1000.0, 2),
+        "visceral_fat": _pos(entry.get("visceralFat"), 1),
+        "metabolic_age": _pos(entry.get("metabolicAge"), 0),
+        "source": str(entry.get("sourceType") or ""),
+        "weigh_in_context": "",
+        "included_in_trend": 1,
     }
+
+
+def _process_weigh_ins(
+    raw_weigh_ins: list[dict[str, Any]],
+    default_tz: ZoneInfo,
+    sleep_end_by_date: dict[str, datetime.datetime],
+    act_intervals_utc: list[tuple[datetime.datetime, datetime.datetime]],
+) -> list[dict[str, Any]]:
+    """Flatten, deduplicate 15-min clusters, classify context, and set included_in_trend."""
+    flattened: list[tuple[datetime.datetime | None, dict[str, Any]]] = []
+    for entry in raw_weigh_ins:
+        if not entry.get("calendarDate"):
+            continue
+        row = _flatten_weigh_in(entry, default_tz=default_tz)
+        ts_dt = _parse_utc_dt(row["timestamp_utc"])
+        flattened.append((ts_dt, row))
+
+    flattened.sort(
+        key=lambda item: (
+            item[1]["date"],
+            item[1]["timestamp_utc"],
+            item[1]["source"],
+        )
+    )
+
+    # 1. Collapse <= 15 min same-source clusters to minimum weight (tie-break latest)
+    deduped: list[tuple[datetime.datetime | None, dict[str, Any]]] = []
+    cluster: list[tuple[datetime.datetime | None, dict[str, Any]]] = []
+
+    def _flush_cluster() -> None:
+        nonlocal cluster
+        if not cluster:
+            return
+        if len(cluster) == 1:
+            deduped.append(cluster[0])
+        else:
+            best = min(
+                cluster,
+                key=lambda item: (
+                    _num(item[1].get("weight_kg")) if _num(item[1].get("weight_kg")) is not None else 1e9,
+                    -(item[0].timestamp() if item[0] is not None else 0.0),
+                ),
+            )
+            deduped.append(best)
+        cluster = []
+
+    for ts_dt, row in flattened:
+        if not cluster:
+            cluster.append((ts_dt, row))
+            continue
+        prev_dt, prev_row = cluster[-1]
+        same_source = row["source"] == prev_row["source"]
+        within_window = (
+            ts_dt is not None
+            and prev_dt is not None
+            and 0.0 <= (ts_dt - prev_dt).total_seconds() <= WEIGH_IN_CLUSTER_SECS
+        )
+        if same_source and within_window:
+            cluster.append((ts_dt, row))
+        else:
+            _flush_cluster()
+            cluster.append((ts_dt, row))
+    _flush_cluster()
+
+    # 2. Classify context: INTRA_WORKOUT, FASTED_MORNING, FED_DAYTIME
+    for ts_dt, row in deduped:
+        in_workout = False
+        if ts_dt is not None:
+            for a_start, a_end in act_intervals_utc:
+                if (a_start - datetime.timedelta(minutes=5)) <= ts_dt <= (
+                    a_end + datetime.timedelta(minutes=15)
+                ):
+                    in_workout = True
+                    break
+        if in_workout:
+            row["weigh_in_context"] = "INTRA_WORKOUT"
+            continue
+
+        sleep_end_dt = sleep_end_by_date.get(row["date"])
+        is_fasted = False
+        if ts_dt is not None and sleep_end_dt is not None:
+            delta_min = (ts_dt - sleep_end_dt).total_seconds() / 60.0
+            if -30.0 <= delta_min <= 120.0:
+                is_fasted = True
+        else:
+            loc_dt = _parse_local_dt(row["timestamp_local"])
+            if loc_dt is not None:
+                hm = loc_dt.hour * 60 + loc_dt.minute
+                if 270 <= hm <= 600:
+                    is_fasted = True
+        row["weigh_in_context"] = "FASTED_MORNING" if is_fasted else "FED_DAYTIME"
+
+    # 3. Prefer INDEX_SCALE within +-30 days and FASTED_MORNING when present on same date
+    scale_dates: list[datetime.date] = []
+    for _, row in deduped:
+        if row["source"] == "INDEX_SCALE":
+            try:
+                scale_dates.append(datetime.date.fromisoformat(row["date"]))
+            except ValueError:
+                pass
+
+    fasted_eligible_dates: set[str] = set()
+    for _, row in deduped:
+        eligible_source = True
+        if row["source"] != "INDEX_SCALE" and scale_dates:
+            try:
+                r_date = datetime.date.fromisoformat(row["date"])
+                if any(abs((r_date - sd).days) <= SCALE_PREFER_WINDOW_DAYS for sd in scale_dates):
+                    eligible_source = False
+            except ValueError:
+                pass
+        row["included_in_trend"] = 1 if eligible_source else 0
+        if eligible_source and row["weigh_in_context"] == "FASTED_MORNING":
+            fasted_eligible_dates.add(row["date"])
+
+    for _, row in deduped:
+        if (
+            row["included_in_trend"] == 1
+            and row["date"] in fasted_eligible_dates
+            and row["weigh_in_context"] != "FASTED_MORNING"
+        ):
+            row["included_in_trend"] = 0
+
+    return [row for _, row in deduped]
+
+
+def _compute_fasted_weight_ewma(
+    daily_rows: list[dict[str, Any]],
+    body_rows: list[dict[str, Any]],
+) -> None:
+    """Populate fasted_weight_7d_ewma_kg on daily_rows (carry forward up to 14 days)."""
+    fasted_by_date: dict[str, list[float]] = {}
+    for b in body_rows:
+        if b.get("included_in_trend") == 1 and b.get("weigh_in_context") == "FASTED_MORNING":
+            w = _num(b.get("weight_kg"))
+            if w is not None:
+                fasted_by_date.setdefault(str(b["date"]), []).append(w)
+
+    ewma: float | None = None
+    last_obs_date: datetime.date | None = None
+    for row in daily_rows:
+        d_str = str(row.get("date") or "")
+        try:
+            d = datetime.date.fromisoformat(d_str)
+        except ValueError:
+            row["fasted_weight_7d_ewma_kg"] = None
+            continue
+        vals = fasted_by_date.get(d_str)
+        if vals:
+            obs = sum(vals) / len(vals)
+            ewma = obs if ewma is None else (EWMA_ALPHA_7D * obs + (1.0 - EWMA_ALPHA_7D) * ewma)
+            last_obs_date = d
+            row["fasted_weight_7d_ewma_kg"] = round(ewma, 2)
+        elif ewma is not None and last_obs_date is not None and (d - last_obs_date).days <= EWMA_MAX_CARRY_DAYS:
+            row["fasted_weight_7d_ewma_kg"] = round(ewma, 2)
+        else:
+            row["fasted_weight_7d_ewma_kg"] = None
 
 
 def _flatten_activity_details(
     raw_dir: Path,
     raw_activities: list[dict[str, Any]],
+    default_tz: ZoneInfo | None = None,
 ) -> tuple[
     list[dict[str, Any]],
     list[dict[str, Any]],
     dict[str, float],
     dict[str, dict[str, Any]],
+    dict[str, dict[str, Any]],
 ]:
-    """Flatten cached activity_details/*.json into splits, strength_sets, decoupling, and weather."""
+    """Flatten cached activity_details/*.json into splits, strength_sets, decoupling, weather, and strength metrics."""
+    tz = default_tz or ZoneInfo(DEFAULT_TIMEZONE)
     details_dir = raw_dir / "activity_details"
     if not details_dir.is_dir():
-        return [], [], {}, {}
+        return [], [], {}, {}, {}
 
-    act_meta: dict[str, tuple[str, str, str, float | None]] = {}
+    act_meta: dict[str, tuple[str, str, str, float | None, datetime.timedelta | None]] = {}
     for act in raw_activities:
         aid = act.get("activityId")
         if aid is None:
             continue
         start_local = str(act.get("startTimeLocal") or "")
+        start_gmt = act.get("startTimeGMT") or act.get("beginTimestamp")
+        offset_td: datetime.timedelta | None = None
+        g_dt = _parse_utc_dt(start_gmt)
+        l_dt = _parse_local_dt(start_local)
+        if g_dt is not None and l_dt is not None:
+            mins = int(round((l_dt - g_dt.replace(tzinfo=None)).total_seconds() / 60.0))
+            if -14 * 60 <= mins <= 14 * 60:
+                offset_td = datetime.timedelta(minutes=mins)
         act_type_obj = act.get("activityType")
         act_type = (
             str(act_type_obj.get("typeKey") or "")
@@ -1213,25 +2184,36 @@ def _flatten_activity_details(
             str(act.get("activityName") or ""),
             act_type,
             _safe_div(act.get("duration"), 60.0, 1),
+            offset_td,
         )
 
     split_rows: list[dict[str, Any]] = []
     strength_rows: list[dict[str, Any]] = []
     decoupling_by_id: dict[str, float] = {}
     weather_by_id: dict[str, dict[str, Any]] = {}
+    strength_metrics_by_id: dict[str, dict[str, Any]] = {}
 
     for path in sorted(details_dir.glob("*.json")):
         detail = _read_json(path)
         if not isinstance(detail, dict):
             continue
         aid_str = str(detail.get("activity_id") or path.stem)
-        act_date, act_name, act_type, dur_min = act_meta.get(aid_str, ("", "", "", None))
+        act_date, act_name, act_type, dur_min, offset_td = act_meta.get(
+            aid_str, ("", "", "", None, None)
+        )
+        summary = _as_dict(detail.get("summary"))
+        s_dto = _as_dict(summary.get("summaryDTO"))
         if not act_date:
-            summary = _as_dict(detail.get("summary"))
-            s_dto = _as_dict(summary.get("summaryDTO"))
             start_l = str(summary.get("startTimeLocal") or s_dto.get("startTimeLocal") or "")
             act_date = start_l[:10] if len(start_l) >= 10 else ""
             act_name = act_name or str(summary.get("activityName") or "")
+        if offset_td is None:
+            g_dt = _parse_utc_dt(summary.get("startTimeGMT") or s_dto.get("startTimeGMT"))
+            l_dt = _parse_local_dt(summary.get("startTimeLocal") or s_dto.get("startTimeLocal"))
+            if g_dt is not None and l_dt is not None:
+                mins = int(round((l_dt - g_dt.replace(tzinfo=None)).total_seconds() / 60.0))
+                if -14 * 60 <= mins <= 14 * 60:
+                    offset_td = datetime.timedelta(minutes=mins)
 
         weather = _as_dict(detail.get("weather"))
         if weather:
@@ -1276,8 +2258,8 @@ def _flatten_activity_details(
                     "duration_min": _safe_div(lap_dur_s, 60.0, 2),
                     "moving_min": _safe_div(lap.get("movingDuration"), 60.0, 2),
                     "pace_min_per_km": pace,
-                    "avg_hr": _round_num(lap.get("averageHR"), 0),
-                    "max_hr": _round_num(lap.get("maxHR"), 0),
+                    "avg_hr": _pos(lap.get("averageHR"), 0),
+                    "max_hr": _pos(lap.get("maxHR"), 0),
                     "elevation_gain_m": _round_num(lap.get("elevationGain"), 1),
                     "elevation_loss_m": _round_num(lap.get("elevationLoss"), 1),
                     "avg_cadence": _round_num(cadence, 1),
@@ -1295,6 +2277,16 @@ def _flatten_activity_details(
         ex_sets = [
             s for s in _as_list(ex_sets_root.get("exerciseSets")) if isinstance(s, dict)
         ]
+        # Strip trailing 0-rep <5.0s ACTIVE ghost sets created on timer stop
+        while ex_sets and _is_ghost_active_set(ex_sets[-1]):
+            ex_sets.pop()
+
+        active_cleaned: list[dict[str, Any]] = []
+        active_sec = 0.0
+        rest_sec = 0.0
+        total_reps = 0
+        tonnage_kg = 0.0
+
         for idx, ex_set in enumerate(ex_sets, start=1):
             candidates = [
                 e for e in _as_list(ex_set.get("exercises")) if isinstance(e, dict)
@@ -1311,22 +2303,48 @@ def _flatten_activity_details(
                 if raw_weight is not None and raw_weight > 0
                 else (0.0 if raw_weight == 0 else None)
             )
-            strength_rows.append(
-                {
-                    "activity_id": aid_str,
-                    "date": act_date,
-                    "activity_name": act_name,
-                    "set_index": idx,
-                    "set_type": ex_set.get("setType") or "",
-                    "category": best.get("category") or "",
-                    "sub_category": best.get("name") or "",
-                    "probability": _round_num(best.get("probability"), 1),
-                    "reps": _round_num(ex_set.get("repetitionCount"), 0),
-                    "weight_kg": weight_kg,
-                    "duration_sec": _round_num(ex_set.get("duration"), 1),
-                    "start_time": ex_set.get("startTime") or "",
-                }
+            st_utc, st_local = _pair_utc_and_local(
+                ex_set.get("startTime"),
+                None,
+                tz,
+                offset_override=offset_td,
             )
+            reps_val = _round_num(ex_set.get("repetitionCount"), 0)
+            dur_val = _round_num(ex_set.get("duration"), 1)
+            set_type = str(ex_set.get("setType") or "")
+            row_set = {
+                "activity_id": aid_str,
+                "date": act_date,
+                "activity_name": act_name,
+                "set_index": idx,
+                "set_type": set_type,
+                "category": best.get("category") or "",
+                "sub_category": best.get("name") or "",
+                "probability": _round_num(best.get("probability"), 1),
+                "reps": reps_val,
+                "weight_kg": weight_kg,
+                "duration_sec": dur_val,
+                "start_time_utc": st_utc,
+                "start_time_local": st_local,
+            }
+            strength_rows.append(row_set)
+            if set_type.upper() == "ACTIVE":
+                active_cleaned.append(row_set)
+                active_sec += _num(dur_val) or 0.0
+                r_n = int(reps_val) if reps_val is not None else 0
+                total_reps += r_n
+                tonnage_kg += r_n * (_num(weight_kg) or 0.0)
+            elif set_type.upper() == "REST":
+                rest_sec += _num(dur_val) or 0.0
+
+        if ex_sets:
+            strength_metrics_by_id[aid_str] = {
+                "working_sets": len(active_cleaned),
+                "total_reps": total_reps,
+                "tonnage_kg": round(tonnage_kg, 1),
+                "work_to_rest_ratio": round(active_sec / rest_sec, 2) if rest_sec > 0 else None,
+                "strength_summary": _build_strength_summary_from_sets(active_cleaned),
+            }
 
     split_rows.sort(
         key=lambda r: (str(r.get("date") or ""), str(r.get("activity_id") or ""), int(r.get("lap_index") or 0)),
@@ -1336,11 +2354,15 @@ def _flatten_activity_details(
         key=lambda r: (str(r.get("date") or ""), str(r.get("activity_id") or ""), -int(r.get("set_index") or 0)),
         reverse=True,
     )
-    return split_rows, strength_rows, decoupling_by_id, weather_by_id
+    return split_rows, strength_rows, decoupling_by_id, weather_by_id, strength_metrics_by_id
 
 
-def _build_historical_daily_rows(raw_dir: Path) -> dict[str, dict[str, Any]]:
+def _build_historical_daily_rows(
+    raw_dir: Path,
+    default_tz: ZoneInfo | None = None,
+) -> dict[str, dict[str, Any]]:
     """Merge multi-year historical wellness range chunks into daily_health-shaped rows by date."""
+    tz = default_tz or ZoneInfo(DEFAULT_TIMEZONE)
     hist_dir = raw_dir / "historical_wellness"
     if not hist_dir.is_dir():
         return {}
@@ -1353,6 +2375,7 @@ def _build_historical_daily_rows(raw_dir: Path) -> dict[str, dict[str, Any]]:
             base["date"] = d
             base["auto_activity_count"] = 0
             base["auto_activity_min"] = 0.0
+            base["data_quality_flags"] = "[]"
             by_date[d] = base
         return by_date[d]
 
@@ -1365,10 +2388,10 @@ def _build_historical_daily_rows(raw_dir: Path) -> dict[str, dict[str, Any]]:
             if not isinstance(entry, dict) or not entry.get("calendarDate"):
                 continue
             r = _row(str(entry["calendarDate"]))
-            r["steps"] = _first_present(_round_num(entry.get("totalSteps"), 0), r["steps"])
-            r["step_goal"] = _first_present(_round_num(entry.get("stepGoal"), 0), r["step_goal"])
+            r["steps"] = _first_present(_non_neg(entry.get("totalSteps"), 0), r["steps"])
+            r["step_goal"] = _first_present(_pos(entry.get("stepGoal"), 0), r["step_goal"])
             r["distance_km"] = _first_present(
-                _safe_div(entry.get("totalDistance"), 1000.0, 2), r["distance_km"]
+                _safe_div_non_neg(entry.get("totalDistance"), 1000.0, 2), r["distance_km"]
             )
 
         for entry in _as_list(chunk.get("rhr_daily")):
@@ -1377,7 +2400,7 @@ def _build_historical_daily_rows(raw_dir: Path) -> dict[str, dict[str, Any]]:
             r = _row(str(entry["calendarDate"]))
             vals = _as_dict(entry.get("values"))
             rhr = _first_present(entry.get("value"), vals.get("restingHeartRate"))
-            r["resting_hr"] = _first_present(_round_num(rhr, 0), r["resting_hr"])
+            r["resting_hr"] = _first_present(_pos(rhr, 0), r["resting_hr"])
 
         for entry in _as_list(chunk.get("sleep_daily")):
             if not isinstance(entry, dict) or not entry.get("calendarDate"):
@@ -1386,28 +2409,42 @@ def _build_historical_daily_rows(raw_dir: Path) -> dict[str, dict[str, Any]]:
             vals = _as_dict(entry.get("values"))
             if not vals:
                 continue
-            r["sleep_hours"] = _first_present(
-                _safe_div(vals.get("totalSleepTimeInSeconds"), 3600.0, 2), r["sleep_hours"]
+            s_utc, s_loc = _pair_utc_and_local(
+                vals.get("gmtSleepStartTimeInMillis"),
+                vals.get("localSleepStartTimeInMillis"),
+                tz,
             )
-            r["deep_min"] = _first_present(_safe_div(vals.get("deepTime"), 60.0, 1), r["deep_min"])
-            r["light_min"] = _first_present(_safe_div(vals.get("lightTime"), 60.0, 1), r["light_min"])
-            r["rem_min"] = _first_present(_safe_div(vals.get("remTime"), 60.0, 1), r["rem_min"])
-            r["awake_min"] = _first_present(_safe_div(vals.get("awakeTime"), 60.0, 1), r["awake_min"])
-            r["sleep_score"] = _first_present(_round_num(vals.get("sleepScore"), 0), r["sleep_score"])
+            e_utc, e_loc = _pair_utc_and_local(
+                vals.get("gmtSleepEndTimeInMillis"),
+                vals.get("localSleepEndTimeInMillis"),
+                tz,
+            )
+            r["sleep_start_utc"] = r["sleep_start_utc"] or s_utc
+            r["sleep_start_local"] = r["sleep_start_local"] or s_loc
+            r["sleep_end_utc"] = r["sleep_end_utc"] or e_utc
+            r["sleep_end_local"] = r["sleep_end_local"] or e_loc
+            r["sleep_hours"] = _first_present(
+                _safe_div_pos(vals.get("totalSleepTimeInSeconds"), 3600.0, 2), r["sleep_hours"]
+            )
+            r["deep_min"] = _first_present(_safe_div_non_neg(vals.get("deepTime"), 60.0, 1), r["deep_min"])
+            r["light_min"] = _first_present(_safe_div_non_neg(vals.get("lightTime"), 60.0, 1), r["light_min"])
+            r["rem_min"] = _first_present(_safe_div_non_neg(vals.get("remTime"), 60.0, 1), r["rem_min"])
+            r["awake_min"] = _first_present(_safe_div_non_neg(vals.get("awakeTime"), 60.0, 1), r["awake_min"])
+            r["sleep_score"] = _first_present(_pos(vals.get("sleepScore"), 0), r["sleep_score"])
             r["sleep_qualifier"] = _first_present(vals.get("sleepScoreQuality"), r["sleep_qualifier"])
-            r["sleep_avg_hr"] = _first_present(_round_num(vals.get("avgHeartRate"), 0), r["sleep_avg_hr"])
-            r["sleep_need_min"] = _first_present(_round_num(vals.get("sleepNeed"), 0), r["sleep_need_min"])
+            r["sleep_avg_hr"] = _first_present(_pos(vals.get("avgHeartRate"), 0), r["sleep_avg_hr"])
+            r["sleep_need_min"] = _first_present(_pos(vals.get("sleepNeed"), 0), r["sleep_need_min"])
             r["body_battery_sleep_gain"] = _first_present(
                 _round_num(vals.get("bodyBatteryChange"), 0), r["body_battery_sleep_gain"]
             )
-            r["resp_sleep_avg"] = _first_present(_round_num(vals.get("respiration"), 1), r["resp_sleep_avg"])
-            r["spo2_avg"] = _first_present(_round_num(vals.get("spO2"), 1), r["spo2_avg"])
-            r["resting_hr"] = _first_present(_round_num(vals.get("restingHeartRate"), 0), r["resting_hr"])
+            r["resp_sleep_avg"] = _first_present(_pos(vals.get("respiration"), 1), r["resp_sleep_avg"])
+            r["spo2_avg"] = _first_present(_pos(vals.get("spO2"), 1), r["spo2_avg"])
+            r["resting_hr"] = _first_present(_pos(vals.get("restingHeartRate"), 0), r["resting_hr"])
             r["hrv_last_night_ms"] = _first_present(
-                _round_num(vals.get("avgOvernightHrv"), 0), r["hrv_last_night_ms"]
+                _pos(vals.get("avgOvernightHrv"), 0), r["hrv_last_night_ms"]
             )
             r["hrv_weekly_avg_ms"] = _first_present(
-                _round_num(vals.get("hrv7dAverage"), 0), r["hrv_weekly_avg_ms"]
+                _pos(vals.get("hrv7dAverage"), 0), r["hrv_weekly_avg_ms"]
             )
             r["hrv_status"] = _first_present(vals.get("hrvStatus"), r["hrv_status"])
 
@@ -1418,20 +2455,20 @@ def _build_historical_daily_rows(raw_dir: Path) -> dict[str, dict[str, Any]]:
             r = _row(str(entry["calendarDate"]))
             base = _as_dict(entry.get("baseline"))
             r["hrv_last_night_ms"] = _first_present(
-                _round_num(entry.get("lastNightAvg"), 0), r["hrv_last_night_ms"]
+                _pos(entry.get("lastNightAvg"), 0), r["hrv_last_night_ms"]
             )
             r["hrv_weekly_avg_ms"] = _first_present(
-                _round_num(entry.get("weeklyAvg"), 0), r["hrv_weekly_avg_ms"]
+                _pos(entry.get("weeklyAvg"), 0), r["hrv_weekly_avg_ms"]
             )
             r["hrv_5min_high_ms"] = _first_present(
-                _round_num(entry.get("lastNight5MinHigh"), 0), r["hrv_5min_high_ms"]
+                _pos(entry.get("lastNight5MinHigh"), 0), r["hrv_5min_high_ms"]
             )
             r["hrv_status"] = _first_present(entry.get("status"), r["hrv_status"])
             r["hrv_baseline_low"] = _first_present(
-                _round_num(base.get("balancedLow"), 0), r["hrv_baseline_low"]
+                _pos(base.get("balancedLow"), 0), r["hrv_baseline_low"]
             )
             r["hrv_baseline_high"] = _first_present(
-                _round_num(base.get("balancedUpper"), 0), r["hrv_baseline_high"]
+                _pos(base.get("balancedUpper"), 0), r["hrv_baseline_high"]
             )
 
         tr_by_date: dict[str, list[dict[str, Any]]] = {}
@@ -1442,16 +2479,19 @@ def _build_historical_daily_rows(raw_dir: Path) -> dict[str, dict[str, Any]]:
             picked = _pick_training_readiness(entries)
             r = _row(d)
             r["training_readiness_score"] = _first_present(
-                _round_num(picked.get("score"), 0), r["training_readiness_score"]
+                _non_neg(picked.get("score"), 0), r["training_readiness_score"]
             )
             r["training_readiness_level"] = _first_present(
                 picked.get("level"), r["training_readiness_level"]
             )
-            r["recovery_time"] = _first_present(
-                _round_num(picked.get("recoveryTime"), 0), r["recovery_time"]
-            )
+            rt_min = _non_neg(picked.get("recoveryTime"), 0)
+            if rt_min is not None:
+                r["recovery_time_min"] = _first_present(rt_min, r["recovery_time_min"])
+                r["recovery_time_hours"] = _first_present(
+                    _minutes_to_hours(rt_min), r["recovery_time_hours"]
+                )
             r["acute_load"] = _first_present(
-                _round_num(picked.get("acuteLoad"), 1), r["acute_load"]
+                _non_neg(picked.get("acuteLoad"), 1), r["acute_load"]
             )
 
         hill_root = _as_dict(chunk.get("hill_score_range"))
@@ -1459,9 +2499,9 @@ def _build_historical_daily_rows(raw_dir: Path) -> dict[str, dict[str, Any]]:
             if not isinstance(entry, dict) or not entry.get("calendarDate"):
                 continue
             r = _row(str(entry["calendarDate"]))
-            r["hill_score"] = _first_present(_round_num(entry.get("overallScore"), 0), r["hill_score"])
+            r["hill_score"] = _first_present(_pos(entry.get("overallScore"), 0), r["hill_score"])
             r["vo2_max"] = _first_present(
-                _round_num(_first_present(entry.get("vo2MaxPreciseValue"), entry.get("vo2Max")), 1),
+                _pos(_first_present(entry.get("vo2MaxPreciseValue"), entry.get("vo2Max")), 1),
                 r["vo2_max"],
             )
 
@@ -1474,7 +2514,7 @@ def _build_historical_daily_rows(raw_dir: Path) -> dict[str, dict[str, Any]]:
                 continue
             r = _row(str(cdate))
             r["vo2_max"] = _first_present(
-                _round_num(_first_present(gen.get("vo2MaxPreciseValue"), gen.get("vo2MaxValue")), 1),
+                _pos(_first_present(gen.get("vo2MaxPreciseValue"), gen.get("vo2MaxValue")), 1),
                 r["vo2_max"],
             )
 
@@ -1491,18 +2531,47 @@ def _merge_daily_rows(
     for d in sorted(set(hist_by_date) | set(per_day_map)):
         base = dict(hist_by_date.get(d) or {col: None for col in DAILY_HEALTH_COLUMNS})
         base["date"] = d
+        base["data_quality_flags"] = base.get("data_quality_flags") or "[]"
         if d in per_day_map:
-            for k, v in per_day_map[d].items():
-                if v is not None and v != "":
+            p_row = per_day_map[d]
+            p_flags = set(_parse_flags(p_row.get("data_quality_flags")))
+            for k, v in p_row.items():
+                if k == "data_quality_flags":
+                    combined = set(_parse_flags(base.get("data_quality_flags"))) | p_flags
+                    base["data_quality_flags"] = _format_flags(combined)
+                elif v is not None and v != "":
                     base[k] = v
                 elif k in {"auto_activity_count", "auto_activity_min"} and v is not None:
                     base[k] = v
+            if "UNWORN_GHOST_SLEEP" in p_flags:
+                for col in (
+                    "sleep_hours",
+                    "deep_min",
+                    "light_min",
+                    "rem_min",
+                    "awake_min",
+                    "sleep_hr_first_half_avg",
+                    "sleep_hr_second_half_avg",
+                    "final_90m_rem_min",
+                    "wake_bouts_count",
+                ):
+                    base[col] = None
+                for col in (
+                    "sleep_start_utc",
+                    "sleep_end_utc",
+                    "sleep_start_local",
+                    "sleep_end_local",
+                    "sleep_hr_min_time_local",
+                ):
+                    base[col] = ""
+        _apply_quality_flags_and_sanitize(base, is_per_day=False)
         merged.append(base)
     return merged
 
 
 def _flatten_athlete_profile(
     athlete_payload: dict[str, Any],
+    raw_activities: list[dict[str, Any]] | None = None,
 ) -> tuple[
     list[dict[str, Any]],
     list[dict[str, Any]],
@@ -1517,6 +2586,15 @@ def _flatten_athlete_profile(
     power_zone_rows: list[dict[str, Any]] = []
     course_rows: list[dict[str, Any]] = []
     badge_rows: list[dict[str, Any]] = []
+
+    act_lookup: dict[str, tuple[str, float | None]] = {}
+    for act in raw_activities or []:
+        aid = act.get("activityId")
+        if aid is None:
+            continue
+        at_obj = act.get("activityType")
+        at_key = str(at_obj.get("typeKey") or "") if isinstance(at_obj, dict) else str(at_obj or "")
+        act_lookup[str(aid)] = (at_key, _round_num(act.get("elevationGain"), 0))
 
     for item in _as_list(athlete_payload.get("fitness_age_weekly")):
         if not isinstance(item, dict):
@@ -1535,6 +2613,8 @@ def _flatten_athlete_profile(
                 "value": fa,
                 "secondary_value": _round_num(vals.get("rhr"), 1),
                 "unit": "years",
+                "activity_type": "",
+                "elevation_gain_m": None,
                 "details": f"body_fat={_fmt_val(bf, '%')} vigorous_days={_fmt_val(vig_days)}",
             }
         )
@@ -1559,6 +2639,8 @@ def _flatten_athlete_profile(
                         "value": secs,
                         "secondary_value": None,
                         "unit": "sec",
+                        "activity_type": "running",
+                        "elevation_gain_m": None,
                         "details": _fmt_hms(secs),
                     }
                 )
@@ -1578,11 +2660,21 @@ def _flatten_athlete_profile(
                     "value": avg_sc,
                     "secondary_value": max_sc,
                     "unit": "score",
+                    "activity_type": "",
+                    "elevation_gain_m": None,
                     "details": f"max={_fmt_val(max_sc)}",
                 }
             )
 
-    split_labels = {1000: "1K", 1609: "1 Mile", 5000: "5K", 10000: "10K"}
+    split_labels = {
+        1000: "1K",
+        1609: "1 Mile",
+        5000: "5K",
+        10000: "10K",
+        21098: "Half Marathon",
+        21097: "Half Marathon",
+        42195: "Marathon",
+    }
     for item in _as_list(athlete_payload.get("fastest_splits_running")):
         if not isinstance(item, dict):
             continue
@@ -1593,6 +2685,8 @@ def _flatten_athlete_profile(
         dist_int = int(dist_m)
         label = split_labels.get(dist_int, f"{dist_int}m")
         pace = _fmt_pace(None, dist_int, secs)
+        aid_str = str(item.get("activityId") or "")
+        act_type, elev_m = act_lookup.get(aid_str, ("", None))
         benchmarks.append(
             {
                 "category": "fastest_splits_running",
@@ -1601,9 +2695,48 @@ def _flatten_athlete_profile(
                 "value": secs,
                 "secondary_value": dist_int,
                 "unit": "sec",
-                "details": f"{_fmt_hms(secs)} ({pace}/km) activity={item.get('activityId') or '-'}",
+                "activity_type": act_type,
+                "elevation_gain_m": elev_m,
+                "details": f"{_fmt_hms(secs)} ({pace}/km) activity={aid_str or '-'}",
             }
         )
+
+    # Derive surface-specific best road vs trail activity benchmarks when available
+    if raw_activities:
+        best_surface: dict[tuple[str, str], dict[str, Any]] = {}
+        for act in raw_activities:
+            at_obj = act.get("activityType")
+            at_key = str(at_obj.get("typeKey") or "") if isinstance(at_obj, dict) else str(at_obj or "")
+            if at_key in ROAD_RUNNING_TYPES:
+                cat = "road_activity_best"
+            elif at_key == "trail_running":
+                cat = "trail_activity_best"
+            else:
+                continue
+            dist_m = _num(act.get("distance"))
+            dur_s = _num(act.get("duration"))
+            if not dist_m or not dur_s or dur_s <= 0:
+                continue
+            for label, lo_m, hi_m in STANDARD_RACE_DISTANCES:
+                if lo_m <= dist_m <= hi_m:
+                    prev = best_surface.get((cat, label))
+                    if prev is None or dur_s < float(prev["value"]):
+                        aid_str = str(act.get("activityId") or "")
+                        elev_m = _round_num(act.get("elevationGain"), 0)
+                        pace = _fmt_pace(None, dist_m, dur_s)
+                        best_surface[(cat, label)] = {
+                            "category": cat,
+                            "date": str(act.get("startTimeLocal") or "")[:10],
+                            "metric": label,
+                            "value": round(dur_s, 1),
+                            "secondary_value": int(round(dist_m)),
+                            "unit": "sec",
+                            "activity_type": at_key,
+                            "elevation_gain_m": elev_m,
+                            "details": f"{_fmt_hms(dur_s)} ({pace}/km) activity={aid_str or '-'}",
+                        }
+        for (_, _), row in sorted(best_surface.items()):
+            benchmarks.append(row)
 
     for z in _as_list(athlete_payload.get("heart_rate_zones")):
         if isinstance(z, dict):
@@ -1836,12 +2969,27 @@ def _mean_col(rows: list[dict[str, Any]], key: str, digits: int = 1) -> float | 
     return int(round(avg)) if digits == 0 else round(avg, digits)
 
 
+def _is_row_partial(
+    row: dict[str, Any],
+    ref_today_str: str,
+    partial_dates: set[str],
+) -> bool:
+    d_str = str(row.get("date") or "")
+    return d_str >= ref_today_str or d_str in partial_dates
+
+
 def _build_weekly_summary(
     daily_rows: list[dict[str, Any]],
     activity_rows: list[dict[str, Any]],
     body_rows: list[dict[str, Any]],
+    *,
+    ref_today: datetime.date | None = None,
+    partial_dates: set[str] | None = None,
 ) -> list[dict[str, Any]]:
     """Aggregate daily, activity, and body composition metrics by ISO week (Monday start)."""
+    today_d = ref_today or datetime.date.today()
+    today_str = today_d.isoformat()
+    p_dates = partial_dates or set()
     daily_by_week: dict[datetime.date, list[dict[str, Any]]] = {}
     acts_by_week: dict[datetime.date, list[dict[str, Any]]] = {}
     body_by_week: dict[datetime.date, list[dict[str, Any]]] = {}
@@ -1876,9 +3024,28 @@ def _build_weekly_summary(
     prev_avg_weight: float | None = None
 
     for wk in all_weeks:
+        wk_end = wk + datetime.timedelta(days=6)
         d_rows = daily_by_week.get(wk, [])
+        complete_d_rows = [
+            r for r in d_rows if not _is_row_partial(r, today_str, p_dates)
+        ]
+        morning_d_rows = [
+            r
+            for r in d_rows
+            if (not _is_row_partial(r, today_str, p_dates)) or r.get("sleep_hours") is not None
+        ]
+        rhr_rows = [
+            r
+            for r in morning_d_rows
+            if not (set(_parse_flags(r.get("data_quality_flags"))) & RECOVERY_FLAG_BAD_RHR)
+        ]
+        is_partial_week = 1 if (wk_end >= today_d or len(complete_d_rows) < len(d_rows)) else 0
+
         a_rows = acts_by_week.get(wk, [])
         b_rows = body_by_week.get(wk, [])
+        eligible_b = [b for b in b_rows if b.get("included_in_trend", 1) == 1]
+        fasted_b = [b for b in eligible_b if b.get("weigh_in_context") == "FASTED_MORNING"]
+        weight_src = fasted_b if fasted_b else eligible_b
 
         rec_acts = [a for a in a_rows if (a.get("source") or "recorded") == "recorded"]
         auto_acts = [a for a in a_rows if a.get("source") == "auto_detected"]
@@ -1912,26 +3079,35 @@ def _build_weekly_summary(
         strength_cnt = sum(1 for a in rec_acts if a.get("type") == "strength_training")
         auto_hours = round(sum((_num(a.get("duration_min")) or 0.0) / 60.0 for a in auto_acts), 2)
 
-        avg_weight = _mean_col(b_rows, "weight_kg", 2)
+        avg_weight = _mean_col(weight_src, "weight_kg", 2)
         weight_delta: float | None = None
         if avg_weight is not None and prev_avg_weight is not None:
             weight_delta = round(float(avg_weight) - prev_avg_weight, 2)
         if avg_weight is not None:
             prev_avg_weight = float(avg_weight)
 
+        ewma_vals = [
+            _num(r.get("fasted_weight_7d_ewma_kg"))
+            for r in d_rows
+            if _num(r.get("fasted_weight_7d_ewma_kg")) is not None
+        ]
+        wk_ewma = round(float(ewma_vals[-1]), 2) if ewma_vals else None
+
         weekly_rows.append(
             {
                 "week_start": wk.isoformat(),
-                "week_end": (wk + datetime.timedelta(days=6)).isoformat(),
+                "week_end": wk_end.isoformat(),
                 "days_tracked": len(d_rows),
-                "avg_steps": _mean_col(d_rows, "steps", 0),
-                "avg_resting_hr": _mean_col(d_rows, "resting_hr", 1),
-                "avg_sleep_hours": _mean_col(d_rows, "sleep_hours", 2),
-                "avg_sleep_score": _mean_col(d_rows, "sleep_score", 0),
-                "avg_hrv_ms": _mean_col(d_rows, "hrv_last_night_ms", 1),
-                "avg_stress": _mean_col(d_rows, "stress_avg", 1),
-                "avg_body_battery_wake": _mean_col(d_rows, "body_battery_wake", 0),
-                "avg_active_kcal": _mean_col(d_rows, "calories_active", 0),
+                "complete_days": len(complete_d_rows),
+                "is_partial_week": is_partial_week,
+                "avg_steps": _mean_col(complete_d_rows, "steps", 0),
+                "avg_resting_hr": _mean_col(rhr_rows, "resting_hr", 1),
+                "avg_sleep_hours": _mean_col(morning_d_rows, "sleep_hours", 2),
+                "avg_sleep_score": _mean_col(morning_d_rows, "sleep_score", 0),
+                "avg_hrv_ms": _mean_col(morning_d_rows, "hrv_last_night_ms", 1),
+                "avg_stress": _mean_col(complete_d_rows, "stress_avg", 1),
+                "avg_body_battery_wake": _mean_col(morning_d_rows, "body_battery_wake", 0),
+                "avg_active_kcal": _mean_col(complete_d_rows, "calories_active", 0),
                 "recorded_activities": len(rec_acts),
                 "recorded_hours": rec_hours,
                 "recorded_distance_km": rec_dist,
@@ -1943,6 +3119,7 @@ def _build_weekly_summary(
                 "auto_hours": auto_hours,
                 "avg_weight_kg": avg_weight,
                 "weight_delta_kg": weight_delta,
+                "fasted_weight_7d_ewma_kg": wk_ewma,
             }
         )
 
@@ -1969,14 +3146,42 @@ def _compute_alerts(
     daily_rows: list[dict[str, Any]],
     activity_rows: list[dict[str, Any]],
     gear_rows: list[dict[str, Any]],
+    *,
+    hr_zone_rows: list[dict[str, Any]] | None = None,
+    config: dict[str, Any] | None = None,
+    stale_activity_ids: list[str] | None = None,
+    ref_today: datetime.date | None = None,
+    partial_dates: set[str] | None = None,
 ) -> list[str]:
-    """Generate automated health, recovery, and training flags from synced data."""
+    """Generate automated health, recovery, quality, and pipeline alerts."""
     alerts: list[str] = []
+    cfg = config or {}
+    muted_uuids: set[str] = set(cfg.get("muted_gear_uuids") or ())
+    ignore_max_all = bool(cfg.get("ignore_max_distance", False))
+    ignore_max_types: set[str] = set(cfg.get("ignore_max_distance_types") or ())
+    today_str = (ref_today or datetime.date.today()).isoformat()
+    p_dates = partial_dates or set()
+
     if daily_rows:
+        complete_rows = [
+            r for r in daily_rows if not _is_row_partial(r, today_str, p_dates)
+        ]
+        last7_complete = complete_rows[-7:]
+        last30_complete = complete_rows[-30:]
         last7 = daily_rows[-7:]
-        last14 = daily_rows[-14:]
+        last14 = complete_rows[-14:]
         last30 = daily_rows[-30:]
         latest = daily_rows[-1]
+
+        sensor_off_days = [
+            r["date"]
+            for r in last7
+            if "SENSOR_OFF_OVERNIGHT" in _parse_flags(r.get("data_quality_flags"))
+        ]
+        if sensor_off_days:
+            alerts.append(
+                f"sensor_disabled_overnight: wrist HR/sleep sensor missing overnight on {', '.join(sensor_off_days)} (provisional RHR suppressed from alerts)."
+            )
 
         low_hrv_days = [
             r["date"]
@@ -1990,9 +3195,20 @@ def _compute_alerts(
                 f"Low HRV streak: overnight HRV fell below personal baseline on {len(low_hrv_days)} of the last 7 days ({', '.join(low_hrv_days)})."
             )
 
-        rhr_30 = _mean_col(last30, "resting_hr", 1)
-        rhr_7 = _mean_col(last7, "resting_hr", 1)
-        latest_rhr = _num(latest.get("resting_hr"))
+        valid_rhr_30 = [
+            r
+            for r in last30
+            if not (set(_parse_flags(r.get("data_quality_flags"))) & RECOVERY_FLAG_BAD_RHR)
+        ]
+        valid_rhr_7 = [
+            r
+            for r in last7
+            if not (set(_parse_flags(r.get("data_quality_flags"))) & RECOVERY_FLAG_BAD_RHR)
+        ]
+        latest_flags = set(_parse_flags(latest.get("data_quality_flags")))
+        rhr_30 = _mean_col(valid_rhr_30, "resting_hr", 1)
+        rhr_7 = _mean_col(valid_rhr_7, "resting_hr", 1)
+        latest_rhr = _num(latest.get("resting_hr")) if not (latest_flags & RECOVERY_FLAG_BAD_RHR) else None
         if rhr_30 is not None:
             if rhr_7 is not None and float(rhr_7) - float(rhr_30) > 4.0:
                 alerts.append(
@@ -2001,6 +3217,22 @@ def _compute_alerts(
             elif latest_rhr is not None and latest_rhr - float(rhr_30) > 4.0:
                 alerts.append(
                     f"Elevated resting HR on {latest['date']}: {int(latest_rhr)} bpm vs 30-day average {rhr_30} bpm."
+                )
+
+        sleep_hr_30 = _mean_col(valid_rhr_30, "sleep_avg_hr", 1)
+        latest_sleep_hr = _num(latest.get("sleep_avg_hr"))
+        if sleep_hr_30 is not None and latest_sleep_hr is not None and (latest_sleep_hr - float(sleep_hr_30)) > 4.0:
+            alerts.append(
+                f"sleep_hr_elevation_gt_4bpm: {latest['date']} overnight sleep avg HR is {int(latest_sleep_hr)} bpm vs 30-day average {sleep_hr_30} bpm (+{latest_sleep_hr - float(sleep_hr_30):.1f} bpm)."
+            )
+
+        steps_7 = _mean_col(last7_complete, "steps", 0)
+        steps_30 = _mean_col(last30_complete, "steps", 0)
+        if steps_7 is not None and steps_30 is not None and float(steps_30) > 0:
+            drop_pct = ((float(steps_30) - float(steps_7)) / float(steps_30)) * 100.0
+            if drop_pct > 25.0:
+                alerts.append(
+                    f"neat_7d_drop_gt_25pct: 7-day complete step average ({int(steps_7):,}) dropped {drop_pct:.1f}% below 30-day average ({int(steps_30):,})."
                 )
 
         short_sleep_days = [
@@ -2041,7 +3273,39 @@ def _compute_alerts(
                 f"High-activity days without manual workout recording (last 14d): {'; '.join(unlogged_high)}."
             )
 
+    for z in hr_zone_rows or []:
+        if str(z.get("training_method") or "").upper() != "LACTATE_THRESHOLD":
+            continue
+        lthr = _num(z.get("lthr"))
+        z4 = _num(z.get("z4_floor"))
+        z5 = _num(z.get("z5_floor"))
+        if lthr is None or lthr <= 0:
+            continue
+        exp_z4 = round(lthr * 0.90)
+        exp_z5 = round(lthr)
+        issues: list[str] = []
+        if z4 is not None and abs(z4 - exp_z4) > 2.0:
+            issues.append(f"z4_floor={int(z4)} vs ~{int(exp_z4)} (90% LTHR)")
+        if z5 is not None and (z5 > lthr or abs(z5 - exp_z5) > 2.0):
+            issues.append(f"z5_floor={int(z5)} vs {int(exp_z5)} (100% LTHR)")
+        if issues:
+            alerts.append(
+                f"hr_zone_lthr_mismatch ({z.get('sport') or 'DEFAULT'} LTHR={int(lthr)} bpm): {', '.join(issues)}."
+            )
+
+    if stale_activity_ids:
+        sample = ", ".join(stale_activity_ids[:5])
+        more = f" (+{len(stale_activity_ids) - 5} more)" if len(stale_activity_ids) > 5 else ""
+        alerts.append(
+            f"stale_activity_details: {len(stale_activity_ids)} recent activity detail cache(s) missing or modified ({sample}{more}). Re-run sync to refresh."
+        )
+
     for g in gear_rows:
+        g_uuid = str(g.get("uuid") or "").strip()
+        g_type = str(g.get("gear_type") or "").strip().upper()
+        g_brand = str(g.get("brand") or "").strip().upper()
+        if ignore_max_all or g_uuid in muted_uuids or g_type in ignore_max_types or g_brand in ignore_max_types:
+            continue
         pct = _num(g.get("usage_pct"))
         if g.get("status") == "ACTIVE" and pct is not None and pct >= 85.0:
             label = f"{g.get('brand', '')} {g.get('name', '')}".strip() or str(g.get("gear_type"))
@@ -2070,6 +3334,9 @@ def _build_health_brief(
     badge_rows: list[dict[str, Any]] | None = None,
     benchmark_rows: list[dict[str, Any]] | None = None,
     profile_summary: dict[str, Any] | None = None,
+    ref_today: datetime.date | None = None,
+    partial_dates: set[str] | None = None,
+    recent_annotations: dict[str, list[dict[str, Any]]] | None = None,
 ) -> str:
     """Generate the compact Gemini-ready health_brief.md report (ASCII/no icons)."""
     now_str = datetime.datetime.now().astimezone().strftime("%Y-%m-%d %H:%M %Z")
@@ -2138,10 +3405,17 @@ def _build_health_brief(
         latest_raw = daily_records[-1] if daily_records else {}
         tm = _as_dict(latest_raw.get("training_metrics"))
         race = _as_dict(tm.get("race_predictions"))
+        rt_h_fmt = (
+            f"{latest_row['recovery_time_hours']} h"
+            if latest_row.get("recovery_time_hours") is not None
+            else "-"
+        )
+        flags_list = _parse_flags(latest_row.get("data_quality_flags"))
+        flags_note = f" [flags: {', '.join(flags_list)}]" if flags_list else ""
         lines.extend(
             [
-                f"- Latest daily record: **{latest_row['date']}**",
-                f"- Training Readiness: **{_fmt_val(latest_row['training_readiness_score'])}** ({_fmt_val(latest_row['training_readiness_level'])}), recovery time: {_fmt_val(latest_row['recovery_time'], ' h')}",
+                f"- Latest daily record: **{latest_row['date']}**{flags_note}",
+                f"- Training Readiness: **{_fmt_val(latest_row['training_readiness_score'])}** ({_fmt_val(latest_row['training_readiness_level'])}), recovery time: {rt_h_fmt}",
                 f"- Training Status: **{_fmt_val(latest_row['training_status'])}** | ACWR: {_fmt_val(latest_row['acwr'])} ({_fmt_val(latest_row['acwr_status'])}) | Acute/Chronic load: {_fmt_val(latest_row['acute_load'])} / {_fmt_val(latest_row['chronic_load'])}",
                 f"- Load Balance: {_fmt_val(latest_row['load_balance_feedback'])}",
                 f"- VO2 Max: **{_fmt_val(latest_row['vo2_max'])}** | Endurance Score: {_fmt_val(latest_row['endurance_score'])} | Hill Score: {_fmt_val(latest_row['hill_score'])}",
@@ -2159,41 +3433,73 @@ def _build_health_brief(
         )
 
     if body_rows:
-        latest_body = body_rows[-1]
+        trend_body = [b for b in body_rows if b.get("included_in_trend", 1) == 1] or body_rows
+        latest_body = trend_body[-1]
+        ewma_str = ""
+        if daily_rows and daily_rows[-1].get("fasted_weight_7d_ewma_kg") is not None:
+            ewma_str = f" | 7d Fasted EWMA: {daily_rows[-1]['fasted_weight_7d_ewma_kg']} kg"
         lines.append(
-            f"- Latest Weigh-in ({latest_body['date']}): **{_fmt_val(latest_body['weight_kg'], ' kg')}** | BMI {_fmt_val(latest_body['bmi'])} | Body Fat {_fmt_val(latest_body['body_fat_pct'], '%')} | Muscle {_fmt_val(latest_body['muscle_mass_kg'], ' kg')}"
+            f"- Latest Weigh-in ({latest_body['date']} [{latest_body.get('weigh_in_context') or '-'}]): **{_fmt_val(latest_body['weight_kg'], ' kg')}** | BMI {_fmt_val(latest_body['bmi'])} | Body Fat {_fmt_val(latest_body['body_fat_pct'], '%')} | Muscle {_fmt_val(latest_body['muscle_mass_kg'], ' kg')}{ewma_str}"
         )
     lines.append("")
 
-    # Rolling Averages
+    # Rolling Averages (daytime cumulative excludes partial current day; morning-finalized includes today when sleep_hours is present)
     lines.append("## Rolling Daily Averages")
     lines.append("")
     if daily_rows:
-        latest_date = datetime.date.fromisoformat(daily_rows[-1]["date"])
+        today_str = (ref_today or datetime.date.today()).isoformat()
+        p_dates = partial_dates or set()
+        complete_rows = [
+            r for r in daily_rows if not _is_row_partial(r, today_str, p_dates)
+        ]
+        morning_rows = [
+            r
+            for r in daily_rows
+            if (not _is_row_partial(r, today_str, p_dates)) or r.get("sleep_hours") is not None
+        ]
+        anchor_day_str = complete_rows[-1]["date"] if complete_rows else daily_rows[-1]["date"]
+        anchor_morn_str = morning_rows[-1]["date"] if morning_rows else daily_rows[-1]["date"]
+        anchor_day = datetime.date.fromisoformat(anchor_day_str)
+        anchor_morn = datetime.date.fromisoformat(anchor_morn_str)
 
-        def _window(days: int) -> list[dict[str, Any]]:
-            cutoff = (latest_date - datetime.timedelta(days=days - 1)).isoformat()
-            return [r for r in daily_rows if r["date"] >= cutoff]
+        def _window_rows(rows: list[dict[str, Any]], anchor: datetime.date, days: int) -> list[dict[str, Any]]:
+            cutoff = (anchor - datetime.timedelta(days=days - 1)).isoformat()
+            return [r for r in rows if cutoff <= r["date"] <= anchor.isoformat()]
 
-        w7 = _window(7)
-        w30 = _window(30)
-        w90 = _window(90)
+        if len(complete_rows) < len(daily_rows):
+            lines.append(
+                f"Cumulative daytime metrics exclude incomplete current day (`{daily_rows[-1]['date']}`); "
+                f"windows end on `{anchor_day_str}`."
+            )
+            lines.append("")
+
         metrics_spec = [
-            ("Steps", "steps", 0),
-            ("Resting HR (bpm)", "resting_hr", 1),
-            ("Sleep (hours)", "sleep_hours", 2),
-            ("Sleep Score", "sleep_score", 0),
-            ("Overnight HRV (ms)", "hrv_last_night_ms", 1),
-            ("Stress Avg", "stress_avg", 1),
-            ("Body Battery Wake", "body_battery_wake", 0),
-            ("Body Battery High", "body_battery_high", 0),
-            ("Active Calories (kcal)", "calories_active", 0),
-            ("Vigorous Intensity (min)", "vigorous_intensity_min", 1),
-            ("Auto-Detected Activity (min)", "auto_activity_min", 1),
+            ("Steps", "steps", 0, False),
+            ("Resting HR (bpm)", "resting_hr", 1, True),
+            ("Sleep (hours)", "sleep_hours", 2, True),
+            ("Sleep Score", "sleep_score", 0, True),
+            ("Overnight HRV (ms)", "hrv_last_night_ms", 1, True),
+            ("Stress Avg", "stress_avg", 1, False),
+            ("Body Battery Wake", "body_battery_wake", 0, True),
+            ("Body Battery High", "body_battery_high", 0, False),
+            ("Active Calories (kcal)", "calories_active", 0, False),
+            ("Vigorous Intensity (min)", "vigorous_intensity_min", 1, False),
+            ("Auto-Detected Activity (min)", "auto_activity_min", 1, False),
         ]
         lines.append("| Metric | 7-Day Avg | 30-Day Avg | 90-Day Avg |")
         lines.append("| :--- | ---: | ---: | ---: |")
-        for label, key, digits in metrics_spec:
+        for label, key, digits, is_morning in metrics_spec:
+            src = morning_rows if is_morning else complete_rows
+            anc = anchor_morn if is_morning else anchor_day
+            if key == "resting_hr":
+                src = [
+                    r
+                    for r in src
+                    if not (set(_parse_flags(r.get("data_quality_flags"))) & RECOVERY_FLAG_BAD_RHR)
+                ]
+            w7 = _window_rows(src, anc, 7)
+            w30 = _window_rows(src, anc, 30)
+            w90 = _window_rows(src, anc, 90)
             lines.append(
                 f"| {label} | {_avg_field(w7, key, digits)} | {_avg_field(w30, key, digits)} | {_avg_field(w90, key, digits)} |"
             )
@@ -2204,13 +3510,14 @@ def _build_health_brief(
     # Body Composition Trend
     lines.append("## Body Composition Trend")
     lines.append("")
-    if body_rows:
-        latest_b = body_rows[-1]
+    trend_body_rows = [b for b in body_rows if b.get("included_in_trend", 1) == 1] or body_rows
+    if trend_body_rows:
+        latest_b = trend_body_rows[-1]
         latest_b_date = datetime.date.fromisoformat(latest_b["date"])
 
         def _nearest_before(days_ago: int) -> dict[str, Any] | None:
             target = (latest_b_date - datetime.timedelta(days=days_ago)).isoformat()
-            candidates = [r for r in body_rows if r["date"] <= target]
+            candidates = [r for r in trend_body_rows if r["date"] <= target]
             return candidates[-1] if candidates else None
 
         checkpoints: list[tuple[str, dict[str, Any] | None]] = [
@@ -2218,7 +3525,7 @@ def _build_health_brief(
             ("~30d ago", _nearest_before(30)),
             ("~90d ago", _nearest_before(90)),
             ("~1y ago", _nearest_before(365)),
-            ("Earliest", body_rows[0]),
+            ("Earliest", trend_body_rows[0]),
         ]
         lines.append("| Checkpoint | Date | Weight (kg) | Body Fat (%) | Muscle (kg) | BMI |")
         lines.append("| :--- | :--- | ---: | ---: | ---: | ---: |")
@@ -2493,21 +3800,41 @@ def _build_health_brief(
         lines.append("## Benchmarks & Predictions Trend")
         lines.append("")
         if fastest_splits:
-            best_by_metric: dict[str, dict[str, Any]] = {}
-            for row in fastest_splits:
-                m = str(row.get("metric") or "")
-                cur = best_by_metric.get(m)
-                if cur is None or (_num(row.get("value")) or 1e9) < (_num(cur.get("value")) or 1e9):
-                    best_by_metric[m] = row
-            lines.append("### Fastest Recorded Running Splits")
-            lines.append("")
-            lines.append("| Distance | Best Time | Date | Details |")
-            lines.append("| :--- | ---: | :--- | :--- |")
-            for row in best_by_metric.values():
-                lines.append(
-                    f"| {row['metric']} | {_fmt_hms(row['value'])} | {row['date'] or '-'} | {row['details']} |"
-                )
-            lines.append("")
+            road_splits = [r for r in fastest_splits if r.get("activity_type") in ROAD_RUNNING_TYPES]
+            trail_splits = [r for r in fastest_splits if r.get("activity_type") == "trail_running"]
+            other_splits = [
+                r
+                for r in fastest_splits
+                if r.get("activity_type") not in ROAD_RUNNING_TYPES and r.get("activity_type") != "trail_running"
+            ]
+
+            def _render_best_table(title: str, rows_in: list[dict[str, Any]]) -> None:
+                best_by_metric: dict[str, dict[str, Any]] = {}
+                for row in rows_in:
+                    m = str(row.get("metric") or "")
+                    cur = best_by_metric.get(m)
+                    if cur is None or (_num(row.get("value")) or 1e9) < (_num(cur.get("value")) or 1e9):
+                        best_by_metric[m] = row
+                if not best_by_metric:
+                    return
+                lines.append(title)
+                lines.append("")
+                lines.append("| Distance | Best Time | Date | Elev Gain (m) | Details |")
+                lines.append("| :--- | ---: | :--- | ---: | :--- |")
+                for row in best_by_metric.values():
+                    lines.append(
+                        f"| {row['metric']} | {_fmt_hms(row['value'])} | {row['date'] or '-'} | {_fmt_val(row.get('elevation_gain_m'))} | {row['details']} |"
+                    )
+                lines.append("")
+
+            road_act_best = [b for b in benchmarks if b.get("category") == "road_activity_best"]
+            trail_act_best = [b for b in benchmarks if b.get("category") == "trail_activity_best"]
+            if road_splits or road_act_best:
+                _render_best_table("### Fastest Road Running Splits & Efforts", road_splits + road_act_best)
+            if trail_splits or trail_act_best:
+                _render_best_table("### Fastest Trail Running Splits & Efforts", trail_splits + trail_act_best)
+            if other_splits:
+                _render_best_table("### Fastest Recorded Running Splits", other_splits)
         if monthly_preds:
             lines.append("### Monthly Race Predictions (Recent Months)")
             lines.append("")
@@ -2546,6 +3873,26 @@ def _build_health_brief(
             )
         lines.append("")
 
+    ann = recent_annotations or {}
+    if any(ann.get(k) for k in ("manual_metrics", "daily_tags", "lab_results")):
+        lines.append("## Sidecar Context & Annotations (`annotations.db`)")
+        lines.append("")
+        if ann.get("manual_metrics"):
+            m0 = ann["manual_metrics"][0]
+            lines.append(
+                f"- Latest Waist Measurement ({m0['date']}): **{m0['waist_navel_cm']} cm** (WHtR: `{m0['whtr']}` at {m0['height_cm']} cm)"
+            )
+        if ann.get("daily_tags"):
+            tag_preview = ", ".join(
+                f"{t['date']} {t['category']}:{t['item']}"
+                for t in ann["daily_tags"][:6]
+            )
+            lines.append(f"- Recent Interventions/Tags: {tag_preview}")
+        if ann.get("lab_results"):
+            lab_dates = sorted({str(r["draw_date"]) for r in ann["lab_results"]}, reverse=True)
+            lines.append(f"- Logged Lab Panels: {', '.join(lab_dates[:5])} ({len(ann['lab_results'])} recent marker rows)")
+        lines.append("")
+
     # Suggested Analysis Prompts for Gemini
     lines.extend(
         [
@@ -2562,27 +3909,46 @@ def _build_health_brief(
     return "\n".join(lines)
 
 
-def generate_exports(data_dir: Path, skip_charts: bool = False) -> dict[str, Any]:
-    """Build CSV exports, health_brief.md, health.db, and optional PNG charts."""
+def generate_exports(
+    data_dir: Path,
+    skip_charts: bool = False,
+    *,
+    today: datetime.date | None = None,
+) -> dict[str, Any]:
+    """Build CSV exports, health_brief.md, manifest.json, charts atomically, and rebuild health.db."""
     raw_dir = data_dir / "raw"
-    latest_dir = data_dir / "latest"
-    latest_dir.mkdir(parents=True, exist_ok=True)
+    final_latest_dir = data_dir / "latest"
+    staging_dir = Path(tempfile.mkdtemp(prefix=".latest.staging.", dir=str(data_dir)))
+    old_latest_dir = data_dir / f".latest.old.{os.getpid()}"
     ensure_profile_context(data_dir)
     profile_context = _load_active_profile_context(data_dir)
+    data_config = _load_data_config(data_dir)
 
     user_data = _read_json(raw_dir / "user_and_devices.json", default={}) or {}
     records_payload = _read_json(raw_dir / "records_and_gear.json", default={}) or {}
     athlete_payload = _read_json(raw_dir / "athlete_profile.json", default={}) or {}
+    default_tz = _resolve_timezone(athlete_payload)
 
     # Daily health raw records
     daily_dir = raw_dir / "daily"
     daily_records: list[dict[str, Any]] = []
+    partial_dates: set[str] = set()
     if daily_dir.is_dir():
         for path in sorted(daily_dir.glob("*.json")):
             rec = _read_json(path)
             if isinstance(rec, dict) and rec.get("date"):
                 daily_records.append(rec)
     daily_records.sort(key=lambda r: str(r.get("date") or ""))
+
+    ref_today = today or (
+        datetime.date.today()
+    )
+    if daily_records:
+        last_rec = daily_records[-1]
+        last_sum = _as_dict(_as_dict(last_rec.get("daily_health")).get("summary"))
+        dur_ms = _num(last_sum.get("durationInMilliseconds"))
+        if dur_ms is not None and dur_ms < PARTIAL_DAY_DURATION_MS:
+            partial_dates.add(str(last_rec.get("date")))
 
     # Recorded activities
     acts_payload = _read_json(raw_dir / "activities.json", default={}) or {}
@@ -2591,34 +3957,65 @@ def generate_exports(data_dir: Path, skip_charts: bool = False) -> dict[str, Any
         v for v in (acts_map.values() if isinstance(acts_map, dict) else []) if isinstance(v, dict)
     ]
 
-    # Activity splits, strength sets, aerobic decoupling, and weather
-    split_rows, strength_rows, decoupling_by_id, weather_by_id = _flatten_activity_details(
-        raw_dir, raw_activities
+    # Detect stale/missing recent (14d) activity details for alert hygiene
+    stale_activity_ids: list[str] = []
+    details_dir = raw_dir / "activity_details"
+    max_act_date_str = max(
+        (str(a.get("startTimeLocal") or "")[:10] for a in raw_activities if a.get("startTimeLocal")),
+        default="",
     )
-    _atomic_write_csv(
-        latest_dir / "activity_splits.csv", ACTIVITY_SPLITS_COLUMNS, split_rows
-    )
-    _atomic_write_csv(
-        latest_dir / "strength_sets.csv", STRENGTH_SETS_COLUMNS, strength_rows
-    )
+    if max_act_date_str:
+        try:
+            inv_ref = datetime.date.fromisoformat(max_act_date_str)
+            inv_cutoff = (inv_ref - datetime.timedelta(days=DETAIL_INVALIDATE_DAYS - 1)).isoformat()
+            for act in raw_activities:
+                aid = act.get("activityId")
+                adate = str(act.get("startTimeLocal") or "")[:10]
+                if aid is None or not adate or adate < inv_cutoff:
+                    continue
+                dp = details_dir / f"{aid}.json"
+                if not dp.is_file():
+                    stale_activity_ids.append(str(aid))
+                    continue
+                cached_d = _read_json(dp)
+                if not isinstance(cached_d, dict):
+                    stale_activity_ids.append(str(aid))
+                    continue
+                saved_fp = cached_d.get("_activity_fingerprint")
+                if saved_fp is not None and saved_fp != _activity_fingerprint(act):
+                    stale_activity_ids.append(str(aid))
+        except ValueError:
+            pass
+
+    # Activity splits, strength sets, aerobic decoupling, weather, and strength metrics
+    (
+        split_rows,
+        strength_rows,
+        decoupling_by_id,
+        weather_by_id,
+        strength_metrics_by_id,
+    ) = _flatten_activity_details(raw_dir, raw_activities, default_tz=default_tz)
 
     # Move IQ events (all raw events + non-overlapping unrecorded activity rows)
     auto_rows, auto_stats_by_date, all_move_iq_rows = _extract_unrecorded_auto_events(
-        daily_records, raw_activities
-    )
-    _atomic_write_csv(
-        latest_dir / "move_iq_events.csv", MOVE_IQ_COLUMNS, all_move_iq_rows
+        daily_records, raw_activities, default_tz=default_tz
     )
 
-    hist_by_date = _build_historical_daily_rows(raw_dir)
+    hist_by_date = _build_historical_daily_rows(raw_dir, default_tz=default_tz)
     per_day_rows = [
-        _flatten_daily_record(rec, auto_stats_by_date) for rec in daily_records
+        _flatten_daily_record(rec, auto_stats_by_date, default_tz=default_tz)
+        for rec in daily_records
     ]
     daily_rows = _merge_daily_rows(hist_by_date, per_day_rows)
-    _atomic_write_csv(latest_dir / "daily_health.csv", DAILY_HEALTH_COLUMNS, daily_rows)
 
     recorded_rows = [
-        _flatten_activity(act, decoupling_by_id, weather_by_id)
+        _flatten_activity(
+            act,
+            decoupling_by_id,
+            weather_by_id,
+            strength_metrics_by_id=strength_metrics_by_id,
+            default_tz=default_tz,
+        )
         for act in raw_activities
     ]
     activity_rows = recorded_rows + auto_rows
@@ -2629,30 +4026,32 @@ def generate_exports(data_dir: Path, skip_charts: bool = False) -> dict[str, Any
         ),
         reverse=True,
     )
-    _atomic_write_csv(latest_dir / "activities.csv", ACTIVITIES_COLUMNS, activity_rows)
 
-    # Body composition
+    # Body composition: dedup 15-min clusters, classify context, prefer INDEX_SCALE & FASTED_MORNING
+    sleep_end_by_date: dict[str, datetime.datetime] = {}
+    for row in daily_rows:
+        se_utc = _parse_utc_dt(row.get("sleep_end_utc"))
+        if se_utc is not None:
+            sleep_end_by_date[str(row["date"])] = se_utc
+    act_intervals_utc = _recorded_intervals_utc(raw_activities, default_tz)
+
     body_payload = _read_json(raw_dir / "body_composition.json", default={}) or {}
     weigh_map = body_payload.get("weigh_ins") if isinstance(body_payload, dict) else {}
     raw_weigh_ins = [
         v for v in (weigh_map.values() if isinstance(weigh_map, dict) else []) if isinstance(v, dict)
     ]
-    body_rows = [
-        _flatten_weigh_in(entry)
-        for entry in raw_weigh_ins
-        if entry.get("calendarDate")
-    ]
-    body_rows.sort(
-        key=lambda r: (str(r.get("date") or ""), str(r.get("timestamp_gmt") or ""))
+    body_rows = _process_weigh_ins(
+        raw_weigh_ins, default_tz, sleep_end_by_date, act_intervals_utc
     )
-    _atomic_write_csv(
-        latest_dir / "body_composition.csv", BODY_COMPOSITION_COLUMNS, body_rows
-    )
+    _compute_fasted_weight_ewma(daily_rows, body_rows)
 
-    # Weekly rollup
-    weekly_rows = _build_weekly_summary(daily_rows, activity_rows, body_rows)
-    _atomic_write_csv(
-        latest_dir / "weekly_summary.csv", WEEKLY_SUMMARY_COLUMNS, weekly_rows
+    # Weekly rollup (excludes partial day from cumulative daytime averages)
+    weekly_rows = _build_weekly_summary(
+        daily_rows,
+        activity_rows,
+        body_rows,
+        ref_today=ref_today,
+        partial_dates=partial_dates,
     )
 
     # Athlete profile benchmarks, zones, courses, badges
@@ -2663,15 +4062,22 @@ def generate_exports(data_dir: Path, skip_charts: bool = False) -> dict[str, Any
         course_rows,
         badge_rows,
         profile_summary,
-    ) = _flatten_athlete_profile(athlete_payload)
-    _atomic_write_csv(
-        latest_dir / "fitness_benchmarks.csv", FITNESS_BENCHMARKS_COLUMNS, benchmark_rows
-    )
+    ) = _flatten_athlete_profile(athlete_payload, raw_activities=raw_activities)
 
     # Personal records & gear
     pr_rows, gear_rows, lt_summary = _flatten_records_and_gear(records_payload)
-    alerts = _compute_alerts(daily_rows, activity_rows, gear_rows)
+    alerts = _compute_alerts(
+        daily_rows,
+        activity_rows,
+        gear_rows,
+        hr_zone_rows=hr_zone_rows,
+        config=data_config,
+        stale_activity_ids=stale_activity_ids,
+        ref_today=ref_today,
+        partial_dates=partial_dates,
+    )
 
+    recent_annotations = load_recent_annotations(data_dir)
     brief = _build_health_brief(
         user_data=user_data,
         profile_context=profile_context,
@@ -2689,14 +4095,94 @@ def generate_exports(data_dir: Path, skip_charts: bool = False) -> dict[str, Any
         badge_rows=badge_rows,
         benchmark_rows=benchmark_rows,
         profile_summary=profile_summary,
+        ref_today=ref_today,
+        partial_dates=partial_dates,
+        recent_annotations=recent_annotations,
     )
-    _atomic_write_text(latest_dir / "health_brief.md", brief)
 
-    agents_src = data_dir / "AGENTS.md"
-    if agents_src.is_file():
-        _atomic_write_text(latest_dir / "AGENTS.md", agents_src.read_text(encoding="utf-8"))
+    complete_dates = [
+        str(r["date"]) for r in daily_rows if not _is_row_partial(r, ref_today.isoformat(), partial_dates)
+    ]
+    latest_date_str = str(daily_rows[-1]["date"]) if daily_rows else None
+    latest_complete_date = complete_dates[-1] if complete_dates else latest_date_str
 
-    # Local SQLite DB
+    try:
+        csv_specs: list[tuple[str, list[str], list[dict[str, Any]]]] = [
+            ("activity_splits.csv", ACTIVITY_SPLITS_COLUMNS, split_rows),
+            ("strength_sets.csv", STRENGTH_SETS_COLUMNS, strength_rows),
+            ("move_iq_events.csv", MOVE_IQ_COLUMNS, all_move_iq_rows),
+            ("daily_health.csv", DAILY_HEALTH_COLUMNS, daily_rows),
+            ("activities.csv", ACTIVITIES_COLUMNS, activity_rows),
+            ("body_composition.csv", BODY_COMPOSITION_COLUMNS, body_rows),
+            ("weekly_summary.csv", WEEKLY_SUMMARY_COLUMNS, weekly_rows),
+            ("fitness_benchmarks.csv", FITNESS_BENCHMARKS_COLUMNS, benchmark_rows),
+        ]
+        for fname, cols, rows in csv_specs:
+            _atomic_write_csv(staging_dir / fname, cols, rows)
+
+        _atomic_write_text(staging_dir / "health_brief.md", brief)
+
+        agents_src = data_dir / "AGENTS.md"
+        if agents_src.is_file():
+            _atomic_write_text(staging_dir / "AGENTS.md", agents_src.read_text(encoding="utf-8"))
+
+        chart_paths: list[Path] = []
+        if not skip_charts:
+            chart_paths = generate_charts(data_dir, latest_dir=staging_dir)
+
+        # Validate staging exports before swapping into latest/
+        for fname, cols, _ in csv_specs:
+            fpath = staging_dir / fname
+            if not fpath.is_file():
+                raise RuntimeError(f"Staging validation failed: missing {fname}")
+            with fpath.open("r", encoding="utf-8", newline="") as handle:
+                header = next(csv.reader(handle), None)
+            if header != cols:
+                raise RuntimeError(f"Staging validation failed: header mismatch in {fname}")
+        if (daily_records or hist_by_date) and not daily_rows:
+            raise RuntimeError("Staging validation failed: daily_health.csv is unexpectedly empty.")
+
+        manifest = {
+            "sync_utc": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "latest_date": latest_date_str,
+            "latest_complete_date": latest_complete_date,
+            "git_sha": _git_short_sha(),
+            "row_counts": {
+                "daily_health": len(daily_rows),
+                "activities": len(activity_rows),
+                "recorded_activities": len(recorded_rows),
+                "auto_detected_activities": len(auto_rows),
+                "move_iq_events": len(all_move_iq_rows),
+                "activity_splits": len(split_rows),
+                "strength_sets": len(strength_rows),
+                "fitness_benchmarks": len(benchmark_rows),
+                "weekly_summary": len(weekly_rows),
+                "body_composition": len(body_rows),
+            },
+            "charts": [p.name for p in chart_paths],
+        }
+        _atomic_write_json(staging_dir / "manifest.json", manifest)
+
+        # Atomic swap staging_dir -> final_latest_dir
+        if old_latest_dir.exists():
+            shutil.rmtree(old_latest_dir)
+        had_existing = final_latest_dir.exists()
+        if had_existing:
+            os.replace(final_latest_dir, old_latest_dir)
+        try:
+            os.replace(staging_dir, final_latest_dir)
+        except BaseException:
+            if had_existing and old_latest_dir.exists() and not final_latest_dir.exists():
+                os.replace(old_latest_dir, final_latest_dir)
+            raise
+        if old_latest_dir.exists():
+            shutil.rmtree(old_latest_dir)
+    except BaseException:
+        if staging_dir.exists():
+            shutil.rmtree(staging_dir, ignore_errors=True)
+        raise
+
+    # Local SQLite DB (deterministically rebuilt from raw/ exports)
     build_health_db(
         data_dir,
         {
@@ -2717,15 +4203,12 @@ def generate_exports(data_dir: Path, skip_charts: bool = False) -> dict[str, Any
         },
     )
 
-    chart_paths: list[Path] = []
-    if not skip_charts:
-        chart_paths = generate_charts(data_dir)
-
     return {
         "daily_count": len(daily_rows),
         "historical_daily_count": len(hist_by_date),
         "daily_start": daily_rows[0]["date"] if daily_rows else None,
-        "daily_end": daily_rows[-1]["date"] if daily_rows else None,
+        "daily_end": latest_date_str,
+        "latest_complete_date": latest_complete_date,
         "activity_count": len(activity_rows),
         "recorded_activity_count": len(recorded_rows),
         "auto_activity_count": len(auto_rows),
@@ -2736,6 +4219,7 @@ def generate_exports(data_dir: Path, skip_charts: bool = False) -> dict[str, Any
         "weekly_count": len(weekly_rows),
         "body_count": len(body_rows),
         "chart_count": len(chart_paths),
+        "manifest": manifest,
     }
 
 
@@ -2929,28 +4413,33 @@ async def sync_activity_details(
         return 0
 
     cutoff = (today - datetime.timedelta(days=detail_days - 1)).isoformat()
+    invalidate_cutoff = (today - datetime.timedelta(days=DETAIL_INVALIDATE_DAYS - 1)).isoformat()
     details_dir = raw_dir / "activity_details"
     details_dir.mkdir(parents=True, exist_ok=True)
 
-    candidates: list[tuple[str, int]] = []
+    candidates: list[tuple[str, int, dict[str, Any]]] = []
     for key, act in acts_map.items():
         if not isinstance(act, dict):
             continue
         act_date = str(act.get("startTimeLocal") or "")[:10]
         if act_date and act_date >= cutoff:
             try:
-                candidates.append((act_date, int(key)))
+                candidates.append((act_date, int(key), act))
             except ValueError:
                 continue
-    candidates.sort(reverse=True)
+    candidates.sort(key=lambda item: (item[0], item[1]), reverse=True)
 
     fetched = 0
-    for _, act_id in candidates:
+    for act_date, act_id, act in candidates:
         detail_path = details_dir / f"{act_id}.json"
+        fp = _activity_fingerprint(act)
         if detail_path.is_file() and not force:
             cached_detail = _read_json(detail_path)
             if isinstance(cached_detail, dict) and "weather" in cached_detail:
-                continue
+                in_invalidate_win = act_date >= invalidate_cutoff
+                cached_fp = cached_detail.get("_activity_fingerprint")
+                if not in_invalidate_win or cached_fp == fp:
+                    continue
         if fetched > 0 and delay > 0:
             await asyncio.sleep(delay)
         try:
@@ -2965,6 +4454,7 @@ async def sync_activity_details(
                 exc,
             )
             break
+        detail["_activity_fingerprint"] = fp
         _atomic_write_json(detail_path, detail)
         fetched += 1
         if fetched % 15 == 0:
@@ -3137,6 +4627,7 @@ async def sync_daily_records(
 
         if is_finalized_cached:
             dh = cached.get("daily_health")
+            sh = cached.get("sleep_and_hrv")
             events_val = dh.get("auto_detected_events") if isinstance(dh, dict) else None
             needs_enrich_backfill = isinstance(events_val, list) and any(
                 isinstance(ev, dict) and not ev.get("hr_enriched")
@@ -3147,31 +4638,44 @@ async def sync_daily_records(
                 and isinstance(dh, dict)
                 and ("auto_detected_events" not in dh or needs_enrich_backfill)
             )
-            if not needs_auto_backfill:
+            sleep_obj = _as_dict(_as_dict(sh).get("sleep")) if isinstance(sh, dict) else {}
+            sleep_dto = _as_dict(sleep_obj.get("dailySleepDTO"))
+            needs_sleep_hr_backfill = (
+                not skip_auto_events
+                and (_num(sleep_dto.get("sleepTimeSeconds")) or 0.0) > 0.0
+                and isinstance(sleep_obj.get("sleepHeartRate"), str)
+            )
+            if not needs_auto_backfill and not needs_sleep_hr_backfill:
                 skipped += 1
                 continue
 
             if (fetched + backfilled_events) > 0 and delay > 0:
                 await asyncio.sleep(delay)
             try:
-                ev_resp = await client.call_tool(
-                    "get_auto_detected_activities",
-                    {"date": day_str, "enrich": True},
-                )
+                if needs_auto_backfill:
+                    ev_resp = await client.call_tool(
+                        "get_auto_detected_activities",
+                        {"date": day_str, "enrich": True},
+                    )
+                    dh["auto_detected_events"] = ev_resp.get("events")
+                if needs_sleep_hr_backfill:
+                    cached["sleep_and_hrv"] = await client.call_tool(
+                        "get_sleep_and_hrv",
+                        {"date": day_str, "include_timeseries": True},
+                    )
             except RateLimitError as exc:
                 logger.warning(
-                    "Rate limit persisted backfilling auto events on %s (%s). Stopping early.",
+                    "Rate limit persisted backfilling cached day %s (%s). Stopping early.",
                     day_str,
                     exc,
                 )
                 rate_limited = True
                 break
-            dh["auto_detected_events"] = ev_resp.get("events")
             _atomic_write_json(day_path, cached)
             backfilled_events += 1
             if backfilled_events % 20 == 0:
                 logger.info(
-                    "Move IQ backfill progress: backfilled=%d (at %s)",
+                    "Cached day backfill progress: backfilled=%d (at %s)",
                     backfilled_events,
                     day_str,
                 )
@@ -3185,7 +4689,7 @@ async def sync_daily_records(
                 "get_daily_health", {"date": day_str, "include_timeseries": False}
             )
             sleep_hrv = await client.call_tool(
-                "get_sleep_and_hrv", {"date": day_str, "include_timeseries": False}
+                "get_sleep_and_hrv", {"date": day_str, "include_timeseries": True}
             )
             training = await client.call_tool(
                 "get_training_metrics", {"date": day_str}
@@ -3228,7 +4732,7 @@ async def sync_daily_records(
     }
 
 
-async def run_sync(args: argparse.Namespace) -> int:
+async def run_sync(args: argparse.Namespace, *, client: Any | None = None) -> int:
     """Execute the full or incremental Garmin sync and export pipeline."""
     data_dir = Path(args.data_dir).expanduser().resolve()
     raw_dir = data_dir / "raw"
@@ -3236,7 +4740,7 @@ async def run_sync(args: argparse.Namespace) -> int:
     today = datetime.date.today()
 
     if args.export_only:
-        summary = generate_exports(data_dir, skip_charts=args.no_charts)
+        summary = generate_exports(data_dir, skip_charts=args.no_charts, today=today)
         print(
             f"[OK] Regenerated exports in {data_dir / 'latest'} "
             f"(daily={summary['daily_count']}, recorded={summary['recorded_activity_count']}, "
@@ -3267,20 +4771,21 @@ async def run_sync(args: argparse.Namespace) -> int:
     hist_stats = {"fetched": 0, "skipped": 0}
     fatal_rate_limit = False
 
-    async with McpGarminClient(token_dir=args.token_dir) as client:
+    client_cm = client if client is not None else McpGarminClient(token_dir=args.token_dir)
+    async with client_cm as active_client:
         try:
-            await sync_user_and_workouts(client, raw_dir, delay=args.delay)
-            await sync_records_and_gear(client, raw_dir)
-            await sync_athlete_profile(client, raw_dir, today=today)
+            await sync_user_and_workouts(active_client, raw_dir, delay=args.delay)
+            await sync_records_and_gear(active_client, raw_dir)
+            await sync_athlete_profile(active_client, raw_dir, today=today)
             activities_fetched = await sync_activities(
-                client,
+                active_client,
                 raw_dir,
                 full=args.full_activities,
                 delay=args.delay,
                 today=today,
             )
             details_fetched = await sync_activity_details(
-                client,
+                active_client,
                 raw_dir,
                 detail_days=args.detail_days,
                 delay=args.delay,
@@ -3288,14 +4793,14 @@ async def run_sync(args: argparse.Namespace) -> int:
                 today=today,
             )
             body_merged = await sync_body_composition(
-                client,
+                active_client,
                 raw_dir,
                 full=args.full_body,
                 delay=args.delay,
                 today=today,
             )
             hist_stats = await sync_historical_wellness(
-                client,
+                active_client,
                 raw_dir,
                 full_history=args.full_history,
                 refresh_days=args.refresh_days,
@@ -3304,7 +4809,7 @@ async def run_sync(args: argparse.Namespace) -> int:
                 force=args.force,
             )
             daily_stats = await sync_daily_records(
-                client,
+                active_client,
                 raw_dir,
                 today=today,
                 dates=dates,
@@ -3317,7 +4822,7 @@ async def run_sync(args: argparse.Namespace) -> int:
             logger.warning("Rate limited during sync: %s", exc)
             fatal_rate_limit = True
 
-    export_summary = generate_exports(data_dir, skip_charts=args.no_charts)
+    export_summary = generate_exports(data_dir, skip_charts=args.no_charts, today=today)
 
     gdrive_summary: dict[str, Any] | None = None
     if args.gdrive_folder:

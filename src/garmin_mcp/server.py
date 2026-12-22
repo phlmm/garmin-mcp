@@ -22,7 +22,14 @@ from garminconnect import (
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 
+from garmin_mcp.annotations import (
+    ensure_annotations_db,
+    record_anthropometrics,
+    record_daily_intervention,
+    record_lab_results,
+)
 from garmin_mcp.auth import session
+from garmin_mcp.workouts import build_strength_workout_payload, push_workout_to_garmin
 
 logging.basicConfig(stream=sys.stderr, level=logging.INFO)
 logger = logging.getLogger(__name__)
@@ -686,12 +693,15 @@ def query_local_health_db(
         clean_sql = _validate_read_only_sql(sql)
 
         base = data_dir or os.environ.get("GARMIN_DATA_DIR") or DEFAULT_DATA_DIR
-        db_path = Path(base).expanduser().resolve() / "health.db"
+        data_root = Path(base).expanduser().resolve()
+        db_path = data_root / "health.db"
         if not db_path.is_file():
             raise RuntimeError(
                 f"Local health database not found at {db_path}. "
                 "Run 'garmin-mcp-sync' first to populate it."
             )
+
+        notes_db_path = ensure_annotations_db(data_root)
 
         try:
             conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
@@ -699,6 +709,10 @@ def query_local_health_db(
             raise ValueError(f"Failed to open SQLite database: {exc}") from exc
 
         try:
+            conn.execute(
+                "ATTACH DATABASE ? AS notes",
+                (f"file:{notes_db_path}?mode=ro",),
+            )
             conn.execute("PRAGMA query_only = ON")
             cursor = conn.execute(clean_sql)
             columns = [desc[0] for desc in (cursor.description or [])]
@@ -707,6 +721,7 @@ def query_local_health_db(
             rows_slice = fetched[:max_rows]
             return {
                 "db_path": str(db_path),
+                "attached_databases": ["notes"],
                 "columns": columns,
                 "row_count": len(rows_slice),
                 "truncated": truncated,
@@ -718,6 +733,274 @@ def query_local_health_db(
             conn.close()
 
     return _run_tool(_run)
+
+
+def _resolve_data_root(data_dir: str | None = None) -> Path:
+    base = data_dir or os.environ.get("GARMIN_DATA_DIR") or DEFAULT_DATA_DIR
+    return Path(base).expanduser().resolve()
+
+
+@mcp.tool()
+def log_anthropometrics(
+    date: str,
+    waist_navel_cm: float,
+    notes: str = "",
+    data_dir: str | None = None,
+) -> dict[str, Any]:
+    """Log waist circumference (at navel, cm) into persistent annotations.db and compute WHtR."""
+
+    def _run() -> dict[str, Any]:
+        return record_anthropometrics(
+            _resolve_data_root(data_dir),
+            date=date,
+            waist_navel_cm=waist_navel_cm,
+            notes=notes,
+        )
+
+    return _run_tool(_run)
+
+
+@mcp.tool()
+def log_daily_intervention(
+    date: str,
+    category: str,
+    item: str,
+    dose: float | None = None,
+    unit: str = "",
+    time_local: str = "",
+    notes: str = "",
+    data_dir: str | None = None,
+) -> dict[str, Any]:
+    """Log a daily intervention, supplement, alcohol intake, sleep disruption, or vitality signal in annotations.db."""
+
+    def _run() -> dict[str, Any]:
+        return record_daily_intervention(
+            _resolve_data_root(data_dir),
+            date=date,
+            category=category,
+            item=item,
+            dose=dose,
+            unit=unit,
+            time_local=time_local,
+            notes=notes,
+        )
+
+    return _run_tool(_run)
+
+
+@mcp.tool()
+def log_lab_results(
+    draw_date: str,
+    fasted: bool,
+    washout_days: int = 0,
+    markers_json: str = "{}",
+    notes: str = "",
+    data_dir: str | None = None,
+) -> dict[str, Any]:
+    """Log longitudinal blood panel markers (hormone, metabolic, micronutrient) into annotations.db."""
+
+    def _run() -> dict[str, Any]:
+        return record_lab_results(
+            _resolve_data_root(data_dir),
+            draw_date=draw_date,
+            fasted=fasted,
+            washout_days=washout_days,
+            markers_json=markers_json,
+            notes=notes,
+        )
+
+    return _run_tool(_run)
+
+
+@mcp.tool()
+def push_structured_workout(
+    workout_name: str,
+    exercises_json: str,
+    description: str = "",
+    replace_existing: bool = True,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """Validate and upload/replace a structured Garmin Strength workout template (use dry_run=True to preview)."""
+
+    def _run() -> dict[str, Any]:
+        payload = build_strength_workout_payload(
+            workout_name=workout_name,
+            exercises_json=exercises_json,
+            description=description,
+        )
+        if dry_run:
+            return {
+                "dry_run": True,
+                "workout_name": payload["workoutName"],
+                "estimated_duration_secs": payload.get("estimatedDurationInSecs"),
+                "payload": payload,
+            }
+        return session.call(
+            lambda client: push_workout_to_garmin(
+                client,
+                payload,
+                replace_existing=replace_existing,
+                data_dir=_resolve_data_root(),
+            )
+        )
+
+    return _run_tool(_run)
+
+
+@mcp.tool()
+async def sync_health_data(
+    days_back: int = 3,
+    force_activity_refresh: bool = False,
+    mirror_gdrive: bool = True,
+    gdrive_remote: str | None = None,
+    data_dir: str | None = None,
+) -> dict[str, Any]:
+    """Run an atomic Garmin sync into data_dir, rebuild health.db, and optionally mirror latest/ to Google Drive."""
+    from garmin_mcp import sync as sync_mod
+
+    if isinstance(days_back, bool) or not isinstance(days_back, int) or not (1 <= days_back <= 365):
+        raise ToolError("days_back must be an integer between 1 and 365.")
+
+    data_root = _resolve_data_root(data_dir)
+    effective_remote: str | None = None
+    if mirror_gdrive:
+        cfg = sync_mod._load_data_config(data_root)
+        effective_remote = (
+            (gdrive_remote or "").strip()
+            or os.environ.get("GARMIN_GDRIVE_REMOTE", "").strip()
+            or str(cfg.get("gdrive_remote") or "").strip()
+            or "gdrive:GarminHealth"
+        )
+
+    argv = [
+        "--data-dir",
+        str(data_root),
+        "--days",
+        str(days_back),
+        "--refresh-days",
+        str(max(days_back, 2)),
+    ]
+    if force_activity_refresh:
+        argv.append("--force")
+    if effective_remote:
+        argv.extend(["--gdrive-remote", effective_remote])
+
+    args = sync_mod.build_parser().parse_args(argv)
+    try:
+        exit_code = await sync_mod.run_sync(args, client=sync_mod.InProcessGarminClient())
+    except (
+        ValueError,
+        RuntimeError,
+        OSError,
+        GarminConnectAuthenticationError,
+        GarminConnectTooManyRequestsError,
+        GarminConnectConnectionError,
+    ) as exc:
+        raise ToolError(str(exc)) from exc
+
+    manifest_path = data_root / "latest" / "manifest.json"
+    manifest: dict[str, Any] = {}
+    if manifest_path.is_file():
+        import json as _json
+
+        manifest = _json.loads(manifest_path.read_text(encoding="utf-8"))
+    return {
+        "exit_code": exit_code,
+        "data_dir": str(data_root),
+        "gdrive_remote": effective_remote,
+        "manifest": manifest,
+    }
+
+
+def _read_text_resource(rel_path: str) -> str:
+    data_root = _resolve_data_root()
+    target = (data_root / rel_path).resolve()
+    if not target.is_file():
+        raise FileNotFoundError(f"Resource file not found at {target}. Run sync_health_data first.")
+    return target.read_text(encoding="utf-8")
+
+
+@mcp.resource(
+    "garmin://brief/latest",
+    name="health_brief",
+    description="Latest Gemini-ready Garmin health and training brief.",
+    mime_type="text/markdown",
+)
+def resource_health_brief() -> str:
+    """Return latest/health_brief.md."""
+    return _read_text_resource("latest/health_brief.md")
+
+
+@mcp.resource(
+    "garmin://guide/agents",
+    name="analysis_guide",
+    description="Health data analysis rules, schema reference, and Garmin caveats.",
+    mime_type="text/markdown",
+)
+def resource_analysis_guide() -> str:
+    """Return AGENTS.md from the synced health data directory."""
+    data_root = _resolve_data_root()
+    if (data_root / "AGENTS.md").is_file():
+        return (data_root / "AGENTS.md").read_text(encoding="utf-8")
+    return _read_text_resource("latest/AGENTS.md")
+
+
+@mcp.resource(
+    "garmin://manifest/latest",
+    name="sync_manifest",
+    description="Latest atomic sync manifest JSON with timestamps, row counts, and charts.",
+    mime_type="application/json",
+)
+def resource_sync_manifest() -> str:
+    """Return latest/manifest.json."""
+    return _read_text_resource("latest/manifest.json")
+
+
+@mcp.resource(
+    "garmin://charts/{chart_name}",
+    name="trend_chart",
+    description="Pre-rendered PNG trend chart from latest/charts/.",
+    mime_type="image/png",
+)
+def resource_trend_chart(chart_name: str) -> bytes:
+    """Return PNG bytes for a chart name under latest/charts/."""
+    clean = str(chart_name or "").strip()
+    if not clean or "/" in clean or "\\" in clean or ".." in clean:
+        raise ValueError(f"Invalid chart name '{chart_name}'.")
+    filename = clean if clean.lower().endswith(".png") else f"{clean}.png"
+    charts_dir = (_resolve_data_root() / "latest" / "charts").resolve()
+    target = (charts_dir / filename).resolve()
+    if target.parent != charts_dir or not target.is_file():
+        raise FileNotFoundError(f"Chart '{filename}' not found under {charts_dir}.")
+    return target.read_bytes()
+
+
+@mcp.prompt(
+    name="daily_recovery_review",
+    description="Review overnight recovery, data quality flags, alerts, and sidecar context.",
+)
+def prompt_daily_recovery_review(focus: str = "readiness and sleep quality") -> str:
+    """Prompt guiding daily recovery analysis using MCP resources and SQLite."""
+    return (
+        "Read garmin://guide/agents and garmin://brief/latest, then use "
+        "query_local_health_db (joining notes.daily_tags and notes.manual_metrics when present) "
+        f"to evaluate {focus}. Respect data_quality_flags, exclude partial today from cumulative "
+        "daytime averages, and report exact dates, numbers, and units with no UTF-8 icons."
+    )
+
+
+@mcp.prompt(
+    name="training_and_body_trend_review",
+    description="Review 90-day training load, strength tonnage, and fasted weight trend.",
+)
+def prompt_training_and_body_trend_review(weeks: int = 12) -> str:
+    """Prompt guiding multi-week training and body composition analysis."""
+    return (
+        f"Analyze the last {weeks} weeks using garmin://brief/latest and query_local_health_db "
+        "against weekly_summary, activities (separating recorded vs auto_detected), strength_sets, "
+        "body_composition (included_in_trend = 1 / weigh_in_context = 'FASTED_MORNING'), and "
+        "notes.manual_metrics. Include exact numbers and units with no UTF-8 icons."
+    )
 
 
 def main() -> None:

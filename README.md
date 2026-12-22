@@ -57,7 +57,19 @@ The tool writes tokens to `~/.config/garmin-mcp/tokens/garmin_tokens.json` with 
 | `get_records_and_gear` | Get personal records, PR types, gear mileage, lactate threshold, and goals |
 | `get_athlete_profile` | Get biometrics, HR/power zones, Fitness Age, lifetime totals, goals, fastest splits, courses, and badges |
 | `get_historical_wellness_range` | Get multi-day daily steps, RHR, sleep, HRV, readiness, hill score, and VO2 max ranges (max 366d) |
-| `query_local_health_db` | Run read-only SQL queries against local `health.db` |
+| `query_local_health_db` | Run read-only SQL queries against `health.db` (auto-attaches `annotations.db` read-only as `notes`) |
+| `log_anthropometrics` | Upsert waist circumference (cm) and auto-computed WHtR into `annotations.db` (`notes.manual_metrics`) |
+| `log_daily_intervention` | Log supplements, alcohol, sleep disruptions, or vitality signals into `annotations.db` (`notes.daily_tags`) |
+| `log_lab_results` | Upsert longitudinal hormone/metabolic/micronutrient panels into `annotations.db` (`notes.lab_results`) |
+| `push_structured_workout` | Validate and upload/replace a structured Garmin Strength workout template (`dry_run=True` preview supported) |
+| `sync_health_data` | Run an atomic Garmin sync, rebuild `health.db`, write `manifest.json`, and mirror `latest/` to Google Drive |
+
+### MCP Resources & Prompts
+- `garmin://brief/latest`: Latest `latest/health_brief.md` report.
+- `garmin://guide/agents`: Analysis guide and schema caveats (`AGENTS.md`).
+- `garmin://manifest/latest`: Latest sync manifest JSON (`sync_utc`, `latest_complete_date`, `git_sha`, row counts, charts).
+- `garmin://charts/{chart_name}`: Pre-rendered PNG trend charts from `latest/charts/`.
+- Prompts: `daily_recovery_review`, `training_and_body_trend_review`.
 
 ## Antigravity Configuration
 
