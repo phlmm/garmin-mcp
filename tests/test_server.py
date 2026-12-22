@@ -945,6 +945,7 @@ def test_tool_annotations_and_readable_resource_errors(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     tools = asyncio.run(server.mcp.list_tools())
+    assert all(t.annotations is not None for t in tools)
     writers = {t.name for t in tools if not (t.annotations and t.annotations.read_only_hint)}
     assert writers == {
         "download_activity_file",
@@ -979,3 +980,53 @@ def test_parallel_calls_log_in_once(tmp_path: Path, monkeypatch: pytest.MonkeyPa
     for t in threads:
         t.join()
     assert len(logins) == 1
+
+
+def test_parallel_auth_errors_reload_tokens_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / "garmin_tokens.json").write_text("{}", encoding="utf-8")
+    lock = threading.Lock()
+    login_count = 0
+
+    class FakeGarmin:
+        def __init__(self) -> None:
+            self.version = 0
+
+        def login(self, tokenstore: str) -> None:
+            nonlocal login_count
+            time.sleep(0.03)
+            with lock:
+                login_count += 1
+                self.version = login_count
+
+    monkeypatch.setattr(auth, "Garmin", FakeGarmin)
+    session = auth.GarminSession(str(tmp_path))
+    # Prime initial client (version 1) that will fail auth.
+    assert session.get_client().version == 1
+
+    barrier = threading.Barrier(4)
+    results: list[int] = []
+    errors: list[BaseException] = []
+
+    def _worker() -> None:
+        try:
+            def _fn(client: Any) -> int:
+                if client.version == 1:
+                    barrier.wait(timeout=5.0)
+                    raise GarminConnectAuthenticationError("expired")
+                return client.version
+
+            results.append(session.call(_fn))
+        except BaseException as exc:
+            errors.append(exc)
+
+    threads = [threading.Thread(target=_worker) for _ in range(4)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+
+    assert not errors
+    assert results == [2, 2, 2, 2]
+    assert login_count == 2

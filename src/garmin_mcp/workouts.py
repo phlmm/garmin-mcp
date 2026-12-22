@@ -1,6 +1,9 @@
 from __future__ import annotations
 
 import json
+import logging
+import os
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -12,6 +15,8 @@ from garminconnect.workout import (
     create_strength_set,
     create_strength_timed_set,
 )
+
+logger = logging.getLogger(__name__)
 
 
 def _format_suggestions(query: str) -> str:
@@ -254,12 +259,21 @@ def push_workout_to_garmin(
         if workouts_path.is_file():
             try:
                 refreshed = client.get_workouts(start=0, limit=100) or []
-                workouts_path.write_text(
-                    json.dumps({"workouts": refreshed}, indent=2) + "\n",
-                    encoding="utf-8",
+                fd, tmp_name = tempfile.mkstemp(
+                    prefix=".workouts.json.",
+                    suffix=".tmp",
+                    dir=str(workouts_path.parent),
                 )
-            except Exception:
-                pass
+                tmp_path = Path(tmp_name)
+                try:
+                    with os.fdopen(fd, "w", encoding="utf-8", newline="") as handle:
+                        handle.write(json.dumps({"workouts": refreshed}, indent=2) + "\n")
+                    os.replace(tmp_path, workouts_path)
+                except BaseException:
+                    tmp_path.unlink(missing_ok=True)
+                    raise
+            except Exception as exc:
+                logger.warning("Failed to refresh cached workouts.json: %s", exc)
 
     return {
         "action": action,

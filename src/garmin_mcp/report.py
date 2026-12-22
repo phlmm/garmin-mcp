@@ -102,7 +102,7 @@ def _plot_recovery_90d(
     ax0 = axes[0]
     band_idx = [
         i
-        for i, (lo, hi) in enumerate(zip(hrv_low, hrv_high))
+        for i, (lo, hi) in enumerate(zip(hrv_low, hrv_high, strict=False))
         if lo is not None and hi is not None
     ]
     if band_idx:
@@ -114,7 +114,7 @@ def _plot_recovery_90d(
             alpha=0.45,
             label="Balanced baseline",
         )
-    hrv_pts = [(d, v) for d, v in zip(dates, hrv) if v is not None]
+    hrv_pts = [(d, v) for d, v in zip(dates, hrv, strict=False) if v is not None]
     if hrv_pts:
         ax0.plot(
             [p[0] for p in hrv_pts],
@@ -125,7 +125,7 @@ def _plot_recovery_90d(
             linewidth=1.1,
             label="Overnight HRV (ms)",
         )
-    hrv7_pts = [(d, v) for d, v in zip(dates, hrv_7d) if v is not None]
+    hrv7_pts = [(d, v) for d, v in zip(dates, hrv_7d, strict=False) if v is not None]
     if hrv7_pts:
         ax0.plot(
             [p[0] for p in hrv7_pts],
@@ -141,7 +141,7 @@ def _plot_recovery_90d(
 
     # Panel 2: Resting HR
     ax1 = axes[1]
-    rhr_pts = [(d, v) for d, v in zip(dates, rhr) if v is not None]
+    rhr_pts = [(d, v) for d, v in zip(dates, rhr, strict=False) if v is not None]
     if rhr_pts:
         ax1.plot(
             [p[0] for p in rhr_pts],
@@ -151,7 +151,7 @@ def _plot_recovery_90d(
             linewidth=1.1,
             label="Resting HR (bpm)",
         )
-    rhr7_pts = [(d, v) for d, v in zip(dates, rhr_7d) if v is not None]
+    rhr7_pts = [(d, v) for d, v in zip(dates, rhr_7d, strict=False) if v is not None]
     if rhr7_pts:
         ax1.plot(
             [p[0] for p in rhr7_pts],
@@ -166,7 +166,7 @@ def _plot_recovery_90d(
 
     # Panel 3: Sleep + Body Battery Wake
     ax2 = axes[2]
-    sleep_pts = [(d, v) for d, v in zip(dates, sleep_h) if v is not None]
+    sleep_pts = [(d, v) for d, v in zip(dates, sleep_h, strict=False) if v is not None]
     if sleep_pts:
         ax2.bar(
             [p[0] for p in sleep_pts],
@@ -180,7 +180,7 @@ def _plot_recovery_90d(
     ax2.set_ylim(0, max([p[1] for p in sleep_pts], default=9.0) + 1.5)
     _format_date_axis(ax2)
 
-    bb_pts = [(d, v) for d, v in zip(dates, bb_wake) if v is not None]
+    bb_pts = [(d, v) for d, v in zip(dates, bb_wake, strict=False) if v is not None]
     if bb_pts:
         ax2b = ax2.twinx()
         ax2b.plot(
@@ -236,8 +236,8 @@ def _plot_training_load_90d(
     fig, axes = plt.subplots(2, 1, figsize=(11, 7), sharex=True)
 
     ax0 = axes[0]
-    acute_pts = [(d, v) for d, v in zip(dates, acute) if v is not None]
-    chronic_pts = [(d, v) for d, v in zip(dates, chronic) if v is not None]
+    acute_pts = [(d, v) for d, v in zip(dates, acute, strict=False) if v is not None]
+    chronic_pts = [(d, v) for d, v in zip(dates, chronic, strict=False) if v is not None]
     if acute_pts:
         ax0.plot(
             [p[0] for p in acute_pts],
@@ -259,7 +259,7 @@ def _plot_training_load_90d(
     ax0.set_title("Training Load, ACWR, and Daily Activity Minutes (Last 90 Days)")
     _format_date_axis(ax0)
 
-    acwr_pts = [(d, v) for d, v in zip(dates, acwr) if v is not None]
+    acwr_pts = [(d, v) for d, v in zip(dates, acwr, strict=False) if v is not None]
     if acwr_pts:
         ax0b = ax0.twinx()
         ax0b.axhspan(0.8, 1.3, color="#bbf7d0", alpha=0.3, label="ACWR Optimal (0.8-1.3)")
@@ -465,7 +465,7 @@ def _plot_long_term_wellness(
 
     # Panel 1: Weekly Avg Steps
     ax0 = axes[0]
-    step_pts = [(d, v) for d, v in zip(dates, steps) if v is not None]
+    step_pts = [(d, v) for d, v in zip(dates, steps, strict=False) if v is not None]
     if step_pts:
         ax0.plot(
             [p[0] for p in step_pts],
@@ -481,7 +481,7 @@ def _plot_long_term_wellness(
 
     # Panel 2: Weekly Avg Resting HR + HRV
     ax1 = axes[1]
-    rhr_pts = [(d, v) for d, v in zip(dates, rhr) if v is not None]
+    rhr_pts = [(d, v) for d, v in zip(dates, rhr, strict=False) if v is not None]
     if rhr_pts:
         ax1.plot(
             [p[0] for p in rhr_pts],
@@ -492,7 +492,7 @@ def _plot_long_term_wellness(
         )
     ax1.set_ylabel("Resting HR (bpm)")
     _format_date_axis(ax1)
-    hrv_pts = [(d, v) for d, v in zip(dates, hrv) if v is not None]
+    hrv_pts = [(d, v) for d, v in zip(dates, hrv, strict=False) if v is not None]
     if hrv_pts:
         ax1b = ax1.twinx()
         ax1b.plot(
@@ -511,7 +511,7 @@ def _plot_long_term_wellness(
 
     # Panel 3: Weekly Avg Sleep + Recorded Activity Hours
     ax2 = axes[2]
-    sleep_pts = [(d, v) for d, v in zip(dates, sleep_h) if v is not None]
+    sleep_pts = [(d, v) for d, v in zip(dates, sleep_h, strict=False) if v is not None]
     if sleep_pts:
         ax2.plot(
             [p[0] for p in sleep_pts],
@@ -522,7 +522,7 @@ def _plot_long_term_wellness(
         )
     ax2.set_ylabel("Sleep (h)")
     _format_date_axis(ax2)
-    rec_pts = [(d, v) for d, v in zip(dates, rec_hrs) if v is not None and v > 0]
+    rec_pts = [(d, v) for d, v in zip(dates, rec_hrs, strict=False) if v is not None and v > 0]
     if rec_pts:
         ax2b = ax2.twinx()
         ax2b.bar(

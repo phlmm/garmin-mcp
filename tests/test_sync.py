@@ -4,7 +4,6 @@ import asyncio
 import csv
 import datetime
 import fcntl
-import io
 import json
 import stat
 from pathlib import Path
@@ -1774,7 +1773,7 @@ def test_weigh_in_context_and_trend_eligibility(
     wake: str, weigh: str, workout: str | None, context: str, included: int
 ) -> None:
     def _utc(clock: str) -> datetime.datetime:
-        return datetime.datetime.fromisoformat(f"2026-03-10T{clock}+02:00").astimezone(datetime.timezone.utc)
+        return datetime.datetime.fromisoformat(f"2026-03-10T{clock}+02:00").astimezone(datetime.UTC)
 
     intervals = [(_utc(workout), _utc(workout) + datetime.timedelta(minutes=30))] if workout else []
     rows = sync._process_weigh_ins(
@@ -1862,3 +1861,248 @@ def test_steep_road_profile_run_and_sidecar_exports(tmp_path: Path) -> None:
     assert manifest["row_counts"]["daily_tags"] == 20
     assert not (latest / "lab_results.csv").exists()
     assert "lab_results" not in manifest["row_counts"]
+
+
+@pytest.mark.parametrize(
+    ("message", "expected"),
+    [
+        ("Remote endpoint not supported", False),
+        ("404 Not Found", False),
+        ("GeoEOF missing field", False),
+        ("API Error 503 - service down", True),
+        ("unexpected EOF", True),
+        ("connection reset by peer", True),
+        ("network error", True),
+    ],
+)
+def test_has_transient_gap_excludes_permanent_unavailable_errors(
+    message: str, expected: bool
+) -> None:
+    assert sync._has_transient_gap({"section": {"unavailable": message}}) is expected
+
+
+def test_transient_gap_healing_marks_incomplete_across_caches(tmp_path: Path) -> None:
+    today = datetime.date(2026, 12, 22)
+    raw_dir = tmp_path / "raw"
+    raw_dir.mkdir()
+    outage = {"unavailable": "API Error 503 - temporary outage"}
+
+    # 1. Historical wellness current half-year chunk stays retryable even with cached fallback.
+    hist_dir = raw_dir / "historical_wellness"
+    hist_dir.mkdir()
+    chunk_path = hist_dir / "2026_H2.json"
+    good_chunk = {
+        "steps": [{"calendarDate": "2026-12-01", "totalSteps": 5000}],
+        "fetched_at": "2026-12-22T08:00:00Z",
+        "finalized": False,
+    }
+    chunk_path.write_text(json.dumps(good_chunk), encoding="utf-8")
+
+    class FlakyHistClient(FakeMcpClient):
+        fail = True
+
+        async def call_tool(
+            self, name: str, arguments: dict[str, Any] | None = None
+        ) -> dict[str, Any]:
+            if name == "get_historical_wellness_range":
+                if self.fail:
+                    return {"steps": outage}
+                return {"steps": [{"calendarDate": "2026-12-01", "totalSteps": 5500}]}
+            if name == "get_activity_details":
+                if self.fail:
+                    return {"weather": outage, "splits": outage}
+                return {
+                    "activity_id": arguments["activity_id"],
+                    "weather": {"temp": 60},
+                    "splits": {"lapDTOs": []},
+                }
+            if name == "get_records_and_gear":
+                return {"records": outage if self.fail else [{"typeId": 1}]}
+            if name == "get_user_and_devices":
+                return {"devices": outage if self.fail else [{"name": "Fenix"}]}
+            if name == "list_workouts":
+                return {"workouts": outage if self.fail else [{"workoutId": 1}]}
+            return await super().call_tool(name, arguments)
+
+    client = FlakyHistClient(today=today)
+
+    # First sync fails (forced) on current chunk; preserves cached steps + recent fetched_at and marks incomplete=True.
+    stats1 = asyncio.run(
+        sync.sync_historical_wellness(client, raw_dir, False, 3, 0.0, today, force=True)
+    )
+    assert stats1["fetched"] >= 1
+    saved_chunk = json.loads(chunk_path.read_text(encoding="utf-8"))
+    assert saved_chunk["incomplete"] is True
+    assert saved_chunk["finalized"] is False
+    assert saved_chunk["fetched_at"] == "2026-12-22T08:00:00Z"
+    assert saved_chunk["steps"] == good_chunk["steps"]
+
+    # Second sync (force=False) must NOT skip for 7 days because incomplete=True; heals cleanly.
+    client.fail = False
+    stats2 = asyncio.run(
+        sync.sync_historical_wellness(client, raw_dir, False, 3, 0.0, today)
+    )
+    assert stats2["fetched"] >= 1
+    healed_chunk = json.loads(chunk_path.read_text(encoding="utf-8"))
+    assert "incomplete" not in healed_chunk
+    assert healed_chunk["steps"][0]["totalSteps"] == 5500
+
+    # 2. Activity older than 14 days retries when forced re-fetch hits a 503 with cached fallback.
+    old_date = (today - datetime.timedelta(days=30)).isoformat()
+    (raw_dir / "activities.json").write_text(
+        json.dumps(
+            {
+                "activities": {
+                    "42": {
+                        "activityId": 42,
+                        "startTimeLocal": f"{old_date} 08:00:00",
+                        "duration": 1800,
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    details_dir = raw_dir / "activity_details"
+    details_dir.mkdir()
+    detail_path = details_dir / "42.json"
+    detail_path.write_text(
+        json.dumps({"activity_id": 42, "weather": {"temp": 55}, "splits": {"lapDTOs": []}}),
+        encoding="utf-8",
+    )
+    client.fail = True
+    assert asyncio.run(sync.sync_activity_details(client, raw_dir, 90, 0.0, True, today)) == 1
+    failed_detail = json.loads(detail_path.read_text(encoding="utf-8"))
+    assert failed_detail["incomplete"] is True
+    assert failed_detail["_activity_fingerprint"] is None
+    assert failed_detail["weather"] == {"temp": 55}
+
+    client.fail = False
+    assert asyncio.run(sync.sync_activity_details(client, raw_dir, 90, 0.0, False, today)) == 1
+    healed_detail = json.loads(detail_path.read_text(encoding="utf-8"))
+    assert "incomplete" not in healed_detail
+    assert healed_detail["weather"] == {"temp": 60}
+    assert healed_detail["_activity_fingerprint"] is not None
+
+    # 3. _build_date_list queues older daily files marked incomplete=True.
+    daily_dir = raw_dir / "daily"
+    daily_dir.mkdir()
+    old_day = datetime.date(2026, 11, 1)
+    (daily_dir / f"{old_day}.json").write_text(
+        json.dumps({"date": str(old_day), "finalized": False, "incomplete": True}),
+        encoding="utf-8",
+    )
+    queued = sync._build_date_list(today, daily_dir, days=3, refresh_days=3, start_date=None, end_date=None)
+    assert old_day in queued
+
+    # 4. Singleton caches preserve good data when a refresh hits a transient 503.
+    (raw_dir / "records_and_gear.json").write_text(json.dumps({"records": [{"typeId": 9}]}), encoding="utf-8")
+    (raw_dir / "user_and_devices.json").write_text(json.dumps({"devices": [{"name": "Cached"}]}), encoding="utf-8")
+    (raw_dir / "workouts.json").write_text(json.dumps({"workouts": [{"workoutId": 99}]}), encoding="utf-8")
+    client.fail = True
+    asyncio.run(sync.sync_records_and_gear(client, raw_dir))
+    asyncio.run(sync.sync_user_and_workouts(client, raw_dir, 0.0))
+    assert json.loads((raw_dir / "records_and_gear.json").read_text(encoding="utf-8"))["records"] == [{"typeId": 9}]
+    assert json.loads((raw_dir / "user_and_devices.json").read_text(encoding="utf-8"))["devices"] == [{"name": "Cached"}]
+    assert json.loads((raw_dir / "workouts.json").read_text(encoding="utf-8"))["workouts"] == [{"workoutId": 99}]
+
+
+def test_activity_details_snaps_offset_drift_and_unworn_rhr_gating(tmp_path: Path) -> None:
+    raw_dir = tmp_path / "raw"
+    details_dir = raw_dir / "activity_details"
+    details_dir.mkdir(parents=True)
+    # Summary GMT/local pair drifts by 1 minute (+03:01 -> must snap to +03:00).
+    detail = {
+        "activity_id": 77,
+        "summary": {
+            "activityName": "Strength Drift",
+            "startTimeGMT": "2026-06-10 05:00:00",
+            "startTimeLocal": "2026-06-10 08:01:00",
+        },
+        "exercise_sets": {
+            "exerciseSets": [
+                {
+                    "setType": "ACTIVE",
+                    "repetitionCount": 5,
+                    "weight": 20000,
+                    "duration": 20.0,
+                    "startTime": "2026-06-10T05:00:00.0",
+                    "exercises": [{"category": "SQUAT", "name": "SQUAT", "probability": 99.0}],
+                }
+            ]
+        },
+    }
+    (details_dir / "77.json").write_text(json.dumps(detail), encoding="utf-8")
+    _, strength_rows, _, _, _ = sync._flatten_activity_details(
+        raw_dir, [], default_tz=ZoneInfo("Europe/Sofia")
+    )
+    assert len(strength_rows) == 1
+    assert strength_rows[0]["start_time_local"] == "2026-06-10T08:00:00+03:00"
+
+    # Unworn day with resting_hr=None does NOT get spurious PROVISIONAL_RHR.
+    def _hist(day: str, rhr: int | None) -> dict[str, Any]:
+        row = {col: None for col in sync.DAILY_HEALTH_COLUMNS}
+        return {**row, "date": day, "steps": 0, "resting_hr": rhr}
+
+    merged = sync._merge_daily_rows(
+        {"2019-03-01": _hist("2019-03-01", None), "2019-03-02": _hist("2019-03-02", 70)},
+        [],
+        recorded_dates=set(),
+    )
+    assert [json.loads(r["data_quality_flags"]) for r in merged] == [[], ["PROVISIONAL_RHR"]]
+
+    # GMT-only recorded activity still populates recorded_dates in generate_exports.
+    (raw_dir / "activities.json").write_text(
+        json.dumps(
+            {
+                "activities": {
+                    "9": {
+                        "activityId": 9,
+                        "startTimeGMT": "2026-03-05 08:00:00",
+                        "activityType": {"typeKey": "running"},
+                        "distance": 5000.0,
+                        "duration": 1500.0,
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    hist_dir = raw_dir / "historical_wellness"
+    hist_dir.mkdir()
+    (hist_dir / "2026_H1.json").write_text(
+        json.dumps(
+            {
+                "daily_steps": [{"calendarDate": "2026-03-05", "totalSteps": 0}],
+                "rhr_daily": [{"calendarDate": "2026-03-05", "value": 68}],
+            }
+        ),
+        encoding="utf-8",
+    )
+    sync.generate_exports(tmp_path, skip_charts=True, today=datetime.date(2026, 12, 22))
+    with (tmp_path / "latest" / "daily_health.csv").open(encoding="utf-8") as fh:
+        by_date = {r["date"]: r for r in csv.DictReader(fh)}
+    assert json.loads(by_date["2026-03-05"]["data_quality_flags"]) == []
+
+
+def test_export_annotations_csv_toggle_and_unlimited_limit(tmp_path: Path) -> None:
+    (tmp_path / "raw").mkdir()
+    annotations.record_anthropometrics(tmp_path, date="2026-03-10", waist_navel_cm=88.0)
+    for i in range(18):
+        annotations.record_daily_intervention(
+            tmp_path, date="2026-03-10", category="supplement", item=f"s{i}"
+        )
+    assert len(annotations.load_recent_annotations(tmp_path, limit=None)["daily_tags"]) == 18
+    assert annotations.load_recent_annotations(tmp_path, limit=0)["daily_tags"] == []
+
+    (tmp_path / "config.toml").write_text(
+        "[exports]\nexport_annotations_csv = false\n", encoding="utf-8"
+    )
+    manifest = sync.generate_exports(
+        tmp_path, skip_charts=True, today=datetime.date(2026, 12, 22)
+    )["manifest"]
+    latest = tmp_path / "latest"
+    assert not (latest / "manual_metrics.csv").exists()
+    assert not (latest / "daily_tags.csv").exists()
+    assert "manual_metrics" not in manifest["row_counts"]
+    assert "daily_tags" not in manifest["row_counts"]

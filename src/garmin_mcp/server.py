@@ -9,8 +9,9 @@ import sqlite3
 import sys
 import time
 import zipfile
+from collections.abc import Callable
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
 
 from garminconnect import (
     Garmin,
@@ -40,6 +41,9 @@ mcp = MCPServer("garmin-connect")
 
 READ_ONLY = ToolAnnotations(read_only_hint=True)
 ADDITIVE = ToolAnnotations(read_only_hint=False, destructive_hint=False)
+IDEMPOTENT_WRITE = ToolAnnotations(
+    read_only_hint=False, destructive_hint=False, idempotent_hint=True
+)
 
 DEFAULT_EXPORT_DIR = "~/Downloads/garmin-exports"
 DEFAULT_DATA_DIR = "~/garmin-health-data"
@@ -184,7 +188,7 @@ def _parse_gmt_ms(ts: Any) -> int | None:
     if "." in clean:
         clean = clean.split(".", 1)[0]
     try:
-        dt = datetime.datetime.fromisoformat(clean).replace(tzinfo=datetime.timezone.utc)
+        dt = datetime.datetime.fromisoformat(clean).replace(tzinfo=datetime.UTC)
         return int(dt.timestamp() * 1000)
     except ValueError:
         return None
@@ -472,7 +476,7 @@ def get_body_and_hydration(
     return _run_tool(_run)
 
 
-@mcp.tool()
+@mcp.tool(annotations=IDEMPOTENT_WRITE)
 def download_activity_file(
     activity_id: int,
     fmt: str = "FIT",
@@ -735,7 +739,7 @@ def query_local_health_db(
                 "columns": columns,
                 "row_count": len(rows_slice),
                 "truncated": truncated,
-                "rows": [dict(zip(columns, row)) for row in rows_slice],
+                "rows": [dict(zip(columns, row, strict=False)) for row in rows_slice],
             }
         except sqlite3.Error as exc:
             if getattr(exc, "sqlite_errorcode", None) == sqlite3.SQLITE_INTERRUPT:
@@ -754,7 +758,7 @@ def _resolve_data_root(data_dir: str | None = None) -> Path:
     return Path(base).expanduser().resolve()
 
 
-@mcp.tool()
+@mcp.tool(annotations=IDEMPOTENT_WRITE)
 def log_anthropometrics(
     date: str,
     waist_navel_cm: float,
@@ -806,7 +810,7 @@ def log_daily_intervention(
     return _run_tool(_run)
 
 
-@mcp.tool()
+@mcp.tool(annotations=IDEMPOTENT_WRITE)
 def log_lab_results(
     draw_date: str,
     fasted: bool,
@@ -830,7 +834,7 @@ def log_lab_results(
     return _run_tool(_run)
 
 
-@mcp.tool()
+@mcp.tool(annotations=ADDITIVE)
 def push_structured_workout(
     workout_name: str,
     exercises_json: str,
@@ -865,7 +869,7 @@ def push_structured_workout(
     return _run_tool(_run)
 
 
-@mcp.tool()
+@mcp.tool(annotations=IDEMPOTENT_WRITE)
 async def sync_health_data(
     days_back: int = 3,
     force_activity_refresh: bool = False,

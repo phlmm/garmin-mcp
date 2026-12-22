@@ -4,8 +4,6 @@ import argparse
 import asyncio
 import csv
 import datetime
-from decimal import Decimal, ROUND_HALF_UP
-import fcntl
 import hashlib
 import json
 import logging
@@ -16,9 +14,15 @@ import subprocess
 import sys
 import tempfile
 import tomllib
+from decimal import ROUND_HALF_UP, Decimal
 from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - non-POSIX fallback
+    fcntl = None  # type: ignore[assignment]
 
 import anyio
 from mcp.client.session import ClientSession
@@ -49,6 +53,7 @@ DECOUPLING_ACTIVITY_TYPES = frozenset(
 )
 
 DEFAULT_TIMEZONE = "Europe/Sofia"
+DEFAULT_TZ = ZoneInfo(DEFAULT_TIMEZONE)
 PARTIAL_DAY_DURATION_MS = 82_800_000
 DETAIL_INVALIDATE_DAYS = 14
 WEIGH_IN_CLUSTER_SECS = 900.0
@@ -445,9 +450,24 @@ def _is_rate_limit_message(message: str) -> bool:
     return "429" in lower or "too many requests" in lower or "rate limit" in lower
 
 
+_TRANSIENT_EOF_RE = re.compile(r"\beof\b", re.IGNORECASE)
+_PERMANENT_UNAVAILABLE_TOKENS = (
+    "not supported",
+    "unsupported",
+    "not found",
+    "404",
+    "400",
+    "401",
+    "403",
+    "forbidden",
+    "invalid",
+    "no data",
+)
+
+
 def _is_transient_message(message: str) -> bool:
     lower = message.lower()
-    return any(
+    if any(
         token in lower
         for token in (
             "timeout",
@@ -459,21 +479,32 @@ def _is_transient_message(message: str) -> bool:
             "unreachable",
             "reset by peer",
             "broken pipe",
-            "eof",
             "temporarily unavailable",
             "remote",
             "502",
             "503",
             "504",
         )
-    )
+    ):
+        return True
+    return bool(_TRANSIENT_EOF_RE.search(lower))
+
+
+def _is_transient_unavailable(message: str) -> bool:
+    """Return True only when an 'unavailable' marker reflects a temporary failure."""
+    lower = message.strip().lower()
+    if not lower:
+        return False
+    if any(tok in lower for tok in _PERMANENT_UNAVAILABLE_TOKENS):
+        return False
+    return _is_transient_message(lower)
 
 
 def _has_transient_gap(value: Any) -> bool:
     """Return True if any section failed on a temporary error rather than being unsupported."""
     if not isinstance(value, dict):
         return False
-    return _is_transient_message(str(value.get("unavailable") or "")) or any(
+    return _is_transient_unavailable(str(value.get("unavailable") or "")) or any(
         _has_transient_gap(v) for v in value.values()
     )
 
@@ -482,7 +513,7 @@ def _fill_transient_gaps(new: Any, old: Any) -> Any:
     """Keep previously cached sections where the new fetch failed on a temporary error."""
     if not isinstance(new, dict) or old is None:
         return new
-    if _is_transient_message(str(new.get("unavailable") or "")):
+    if _is_transient_unavailable(str(new.get("unavailable") or "")):
         return old
     if not isinstance(old, dict):
         return new
@@ -633,14 +664,14 @@ def _resolve_timezone(athlete_payload: dict[str, Any] | None = None) -> ZoneInfo
                 return ZoneInfo(tz_name)
             except ZoneInfoNotFoundError:
                 pass
-    return ZoneInfo(DEFAULT_TIMEZONE)
+    return DEFAULT_TZ
 
 
 def _parse_local_dt(ts: Any) -> datetime.datetime | None:
     """Parse Garmin local timestamps ('YYYY-MM-DD HH:MM:SS' or ISO) into naive datetime."""
     if isinstance(ts, (int, float)) and not isinstance(ts, bool) and ts > 0:
         return datetime.datetime.fromtimestamp(
-            ts / 1000.0, tz=datetime.timezone.utc
+            ts / 1000.0, tz=datetime.UTC
         ).replace(tzinfo=None)
     if not isinstance(ts, str) or not ts.strip():
         return None
@@ -658,14 +689,13 @@ def _parse_utc_dt(ts: Any) -> datetime.datetime | None:
     """Parse Garmin GMT timestamps (epoch ms or string) into aware UTC datetime."""
     if isinstance(ts, (int, float)) and not isinstance(ts, bool) and ts > 0:
         return datetime.datetime.fromtimestamp(
-            ts / 1000.0, tz=datetime.timezone.utc
+            ts / 1000.0, tz=datetime.UTC
         )
     if not isinstance(ts, str) or not ts.strip():
         return None
     clean = ts.strip().replace("T", " ")
     has_tz = bool(re.search(r"(?:Z|[+-]\d{2}:\d{2})$", clean))
-    if clean.endswith("Z"):
-        clean = clean[:-1]
+    clean = clean.removesuffix("Z")
     if "." in clean and not has_tz:
         clean = clean.split(".", 1)[0]
     try:
@@ -673,27 +703,27 @@ def _parse_utc_dt(ts: Any) -> datetime.datetime | None:
     except ValueError:
         return None
     if dt.tzinfo is None:
-        return dt.replace(tzinfo=datetime.timezone.utc)
-    return dt.astimezone(datetime.timezone.utc)
+        return dt.replace(tzinfo=datetime.UTC)
+    return dt.astimezone(datetime.UTC)
 
 
 def _format_utc_z(dt: datetime.datetime | None) -> str:
     if dt is None:
         return ""
-    utc_dt = dt.astimezone(datetime.timezone.utc) if dt.tzinfo else dt.replace(tzinfo=datetime.timezone.utc)
+    utc_dt = dt.astimezone(datetime.UTC) if dt.tzinfo else dt.replace(tzinfo=datetime.UTC)
     return utc_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 def _format_local_iso(
     dt_utc: datetime.datetime | None,
-    tz: ZoneInfo | datetime.timezone = ZoneInfo(DEFAULT_TIMEZONE),
+    tz: ZoneInfo | datetime.timezone = DEFAULT_TZ,
 ) -> str:
     if dt_utc is None:
         return ""
     aware_utc = (
-        dt_utc.astimezone(datetime.timezone.utc)
+        dt_utc.astimezone(datetime.UTC)
         if dt_utc.tzinfo
-        else dt_utc.replace(tzinfo=datetime.timezone.utc)
+        else dt_utc.replace(tzinfo=datetime.UTC)
     )
     local_dt = aware_utc.astimezone(tz)
     offset = local_dt.strftime("%z")
@@ -824,6 +854,7 @@ def _load_data_config(data_dir: Path) -> dict[str, Any]:
         "ignore_max_distance": False,
         "ignore_max_distance_types": set(),
         "gdrive_remote": "",
+        "export_annotations_csv": True,
     }
     toml_path = data_dir / "config.toml"
     if toml_path.is_file():
@@ -844,6 +875,11 @@ def _load_data_config(data_dir: Path) -> dict[str, Any]:
         gdrive_sec = raw_cfg.get("gdrive")
         if isinstance(gdrive_sec, dict) and gdrive_sec.get("remote"):
             cfg["gdrive_remote"] = str(gdrive_sec["remote"]).strip()
+        exports_sec = raw_cfg.get("exports")
+        if isinstance(exports_sec, dict) and isinstance(
+            exports_sec.get("export_annotations_csv"), bool
+        ):
+            cfg["export_annotations_csv"] = exports_sec["export_annotations_csv"]
 
     ctx_path = data_dir / "profile_context.md"
     if ctx_path.is_file():
@@ -2212,9 +2248,7 @@ def _flatten_activity_details(
         g_dt = _parse_utc_dt(start_gmt)
         l_dt = _parse_local_dt(start_local)
         if g_dt is not None and l_dt is not None:
-            mins = int(round((l_dt - g_dt.replace(tzinfo=None)).total_seconds() / 60.0))
-            if -14 * 60 <= mins <= 14 * 60:
-                offset_td = datetime.timedelta(minutes=mins)
+            offset_td = _utc_offset(g_dt, l_dt)
         act_type_obj = act.get("activityType")
         act_type = (
             str(act_type_obj.get("typeKey") or "")
@@ -2253,9 +2287,7 @@ def _flatten_activity_details(
             g_dt = _parse_utc_dt(summary.get("startTimeGMT") or s_dto.get("startTimeGMT"))
             l_dt = _parse_local_dt(summary.get("startTimeLocal") or s_dto.get("startTimeLocal"))
             if g_dt is not None and l_dt is not None:
-                mins = int(round((l_dt - g_dt.replace(tzinfo=None)).total_seconds() / 60.0))
-                if -14 * 60 <= mins <= 14 * 60:
-                    offset_td = datetime.timedelta(minutes=mins)
+                offset_td = _utc_offset(g_dt, l_dt)
 
         weather = _as_dict(detail.get("weather"))
         if weather:
@@ -2609,7 +2641,12 @@ def _merge_daily_rows(
                     base[col] = ""
         _apply_quality_flags_and_sanitize(base, is_per_day=False)
         # Watch not worn: any resting HR on such a day is residual, not measured.
-        if base.get("steps") == 0 and base.get("sleep_hours") is None and d not in recorded_dates:
+        if (
+            base.get("resting_hr") is not None
+            and base.get("steps") == 0
+            and base.get("sleep_hours") is None
+            and d not in recorded_dates
+        ):
             base["data_quality_flags"] = _format_flags(
                 [*_parse_flags(base["data_quality_flags"]), "PROVISIONAL_RHR"]
             )
@@ -4040,7 +4077,10 @@ def generate_exports(
                     stale_activity_ids.append(str(aid))
                     continue
                 saved_fp = cached_d.get("_activity_fingerprint")
-                if saved_fp is not None and saved_fp != _activity_fingerprint(act):
+                if cached_d.get("incomplete") is True or (
+                    "_activity_fingerprint" in cached_d
+                    and saved_fp != _activity_fingerprint(act)
+                ):
                     stale_activity_ids.append(str(aid))
         except ValueError:
             pass
@@ -4059,17 +4099,6 @@ def generate_exports(
         daily_records, raw_activities, default_tz=default_tz
     )
 
-    hist_by_date = _build_historical_daily_rows(raw_dir, default_tz=default_tz)
-    per_day_rows = [
-        _flatten_daily_record(rec, auto_stats_by_date, default_tz=default_tz)
-        for rec in daily_records
-    ]
-    daily_rows = _merge_daily_rows(
-        hist_by_date,
-        per_day_rows,
-        recorded_dates={str(a.get("startTimeLocal") or "")[:10] for a in raw_activities},
-    )
-
     recorded_rows = [
         _flatten_activity(
             act,
@@ -4080,6 +4109,16 @@ def generate_exports(
         )
         for act in raw_activities
     ]
+    hist_by_date = _build_historical_daily_rows(raw_dir, default_tz=default_tz)
+    per_day_rows = [
+        _flatten_daily_record(rec, auto_stats_by_date, default_tz=default_tz)
+        for rec in daily_records
+    ]
+    daily_rows = _merge_daily_rows(
+        hist_by_date,
+        per_day_rows,
+        recorded_dates={str(r["date"]) for r in recorded_rows if r.get("date")},
+    )
     activity_rows = recorded_rows + auto_rows
     activity_rows.sort(
         key=lambda r: (
@@ -4179,10 +4218,13 @@ def generate_exports(
             ("weekly_summary.csv", WEEKLY_SUMMARY_COLUMNS, weekly_rows),
             ("fitness_benchmarks.csv", FITNESS_BENCHMARKS_COLUMNS, benchmark_rows),
         ]
-        # LIMIT -1 is SQLite for "all rows".
-        sidecar_tables = {
-            name: rows for name, rows in load_recent_annotations(data_dir, limit=-1).items() if rows
-        }
+        sidecar_tables: dict[str, list[dict[str, Any]]] = {}
+        if data_config.get("export_annotations_csv", True):
+            sidecar_tables = {
+                name: rows
+                for name, rows in load_recent_annotations(data_dir, limit=None).items()
+                if rows
+            }
         csv_specs += [(f"{name}.csv", list(rows[0]), rows) for name, rows in sidecar_tables.items()]
         for fname, cols, rows in csv_specs:
             _atomic_write_csv(staging_dir / fname, cols, rows)
@@ -4210,7 +4252,7 @@ def generate_exports(
             raise RuntimeError("Staging validation failed: daily_health.csv is unexpectedly empty.")
 
         manifest = {
-            "sync_utc": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "sync_utc": datetime.datetime.now(datetime.UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
             "latest_date": latest_date_str,
             "latest_complete_date": latest_complete_date,
             "git_sha": _git_short_sha(),
@@ -4295,38 +4337,49 @@ async def sync_user_and_workouts(
     client: McpGarminClient, raw_dir: Path, delay: float
 ) -> None:
     """Refresh user/devices and saved workout library."""
+    user_path = raw_dir / "user_and_devices.json"
     user_info = await client.call_tool("get_user_and_devices")
-    _atomic_write_json(raw_dir / "user_and_devices.json", user_info)
+    _atomic_write_json(user_path, _fill_transient_gaps(user_info, _read_json(user_path)))
 
+    workouts_path = raw_dir / "workouts.json"
     workouts: list[dict[str, Any]] = []
     start = 0
     page_size = 100
+    had_gap = False
     while True:
         if start > 0 and delay > 0:
             await asyncio.sleep(delay)
         page = await client.call_tool("list_workouts", {"start": start, "limit": page_size})
+        if _has_transient_gap(page):
+            had_gap = True
+            break
         items = [w for w in _as_list(page.get("workouts")) if isinstance(w, dict)]
         workouts.extend(items)
         if len(items) < page_size:
             break
         start += page_size
-    _atomic_write_json(raw_dir / "workouts.json", {"workouts": workouts})
+    if had_gap and workouts_path.is_file():
+        logger.warning("Transient error fetching workouts; preserving cached workouts.json.")
+    else:
+        _atomic_write_json(workouts_path, {"workouts": workouts})
 
 
 async def sync_records_and_gear(
     client: McpGarminClient, raw_dir: Path
 ) -> None:
     """Refresh personal records, gear mileage, lactate threshold, and goals."""
+    rec_path = raw_dir / "records_and_gear.json"
     payload = await client.call_tool("get_records_and_gear")
-    _atomic_write_json(raw_dir / "records_and_gear.json", payload)
+    _atomic_write_json(rec_path, _fill_transient_gaps(payload, _read_json(rec_path)))
 
 
 async def sync_athlete_profile(
     client: McpGarminClient, raw_dir: Path, today: datetime.date
 ) -> None:
     """Refresh biometrics, HR/power zones, Fitness Age, lifetime totals, courses, and badges."""
+    prof_path = raw_dir / "athlete_profile.json"
     payload = await client.call_tool("get_athlete_profile", {"date": today.isoformat()})
-    _atomic_write_json(raw_dir / "athlete_profile.json", payload)
+    _atomic_write_json(prof_path, _fill_transient_gaps(payload, _read_json(prof_path)))
 
 
 async def sync_historical_wellness(
@@ -4343,7 +4396,7 @@ async def sync_historical_wellness(
     hist_dir.mkdir(parents=True, exist_ok=True)
     today_str = today.isoformat()
     finalize_cutoff = (today - datetime.timedelta(days=refresh_days)).isoformat()
-    now_utc = datetime.datetime.now(datetime.timezone.utc)
+    now_utc = datetime.datetime.now(datetime.UTC)
 
     chunks: list[tuple[str, str, str]] = []
     for year in range(today.year, HISTORICAL_START_YEAR - 1, -1):
@@ -4365,24 +4418,22 @@ async def sync_historical_wellness(
         is_finalized_period = end_str < finalize_cutoff
 
         if not force and not full_history and isinstance(cached, dict):
-            if (
-                cached.get("finalized") is True
-                and is_finalized_period
-                and not _has_transient_gap(cached)
-            ):
-                skipped += 1
-                continue
-            fetched_at_str = str(cached.get("fetched_at") or "")
-            if fetched_at_str:
-                try:
-                    fetched_dt = datetime.datetime.strptime(
-                        fetched_at_str, "%Y-%m-%dT%H:%M:%SZ"
-                    ).replace(tzinfo=datetime.timezone.utc)
-                    if (now_utc - fetched_dt).days < 7:
-                        skipped += 1
-                        continue
-                except ValueError:
-                    pass
+            cached_complete = not cached.get("incomplete") and not _has_transient_gap(cached)
+            if cached_complete:
+                if cached.get("finalized") is True and is_finalized_period:
+                    skipped += 1
+                    continue
+                fetched_at_str = str(cached.get("fetched_at") or "")
+                if fetched_at_str:
+                    try:
+                        fetched_dt = datetime.datetime.strptime(
+                            fetched_at_str, "%Y-%m-%dT%H:%M:%SZ"
+                        ).replace(tzinfo=datetime.UTC)
+                        if (now_utc - fetched_dt).days < 7:
+                            skipped += 1
+                            continue
+                    except ValueError:
+                        pass
 
         if fetched > 0 and delay > 0:
             await asyncio.sleep(delay)
@@ -4399,9 +4450,19 @@ async def sync_historical_wellness(
             )
             break
 
-        payload["fetched_at"] = now_utc.strftime("%Y-%m-%dT%H:%M:%SZ")
-        payload["finalized"] = is_finalized_period and not _has_transient_gap(payload)
-        _atomic_write_json(chunk_path, _fill_transient_gaps(payload, cached))
+        has_gap = _has_transient_gap(payload)
+        merged = _fill_transient_gaps(payload, cached)
+        if has_gap:
+            merged["fetched_at"] = (
+                str(cached.get("fetched_at") or "") if isinstance(cached, dict) else ""
+            )
+            merged["finalized"] = False
+            merged["incomplete"] = True
+        else:
+            merged["fetched_at"] = now_utc.strftime("%Y-%m-%dT%H:%M:%SZ")
+            merged["finalized"] = is_finalized_period
+            merged.pop("incomplete", None)
+        _atomic_write_json(chunk_path, merged)
         fetched += 1
         if fetched % 4 == 0:
             logger.info("Historical wellness sync progress: fetched=%d (at %s)", fetched, name)
@@ -4510,7 +4571,12 @@ async def sync_activity_details(
             if (
                 isinstance(cached_detail, dict)
                 and "weather" in cached_detail
+                and not cached_detail.get("incomplete")
                 and not _has_transient_gap(cached_detail)
+                and not (
+                    "_activity_fingerprint" in cached_detail
+                    and cached_detail.get("_activity_fingerprint") is None
+                )
             ):
                 in_invalidate_win = act_date >= invalidate_cutoff
                 cached_fp = cached_detail.get("_activity_fingerprint")
@@ -4530,9 +4596,15 @@ async def sync_activity_details(
                 exc,
             )
             break
+        has_gap = _has_transient_gap(detail)
+        merged = _fill_transient_gaps(detail, cached_detail)
         # No fingerprint on an incomplete fetch, so the next sync retries it.
-        detail["_activity_fingerprint"] = None if _has_transient_gap(detail) else fp
-        _atomic_write_json(detail_path, _fill_transient_gaps(detail, cached_detail))
+        merged["_activity_fingerprint"] = None if has_gap else fp
+        if has_gap:
+            merged["incomplete"] = True
+        else:
+            merged.pop("incomplete", None)
+        _atomic_write_json(detail_path, merged)
         fetched += 1
         if fetched % 15 == 0:
             logger.info("Activity details sync progress: fetched=%d", fetched)
@@ -4667,7 +4739,30 @@ def _build_date_list(
         has_cached = daily_dir.is_dir() and any(daily_dir.glob("*.json"))
         target_days = refresh_days if has_cached else DEFAULT_INITIAL_DAYS
 
-    return [today - datetime.timedelta(days=i) for i in range(target_days)]
+    base_dates = [today - datetime.timedelta(days=i) for i in range(target_days)]
+    seen = set(base_dates)
+    extra_dates: list[datetime.date] = []
+    if daily_dir.is_dir():
+        finalize_cutoff = today - datetime.timedelta(days=refresh_days)
+        for path in sorted(daily_dir.glob("*.json"), reverse=True):
+            try:
+                day = datetime.date.fromisoformat(path.stem)
+            except ValueError:
+                continue
+            if day > today or day in seen:
+                continue
+            rec = _read_json(path)
+            if not isinstance(rec, dict):
+                continue
+            needs_retry = (
+                rec.get("incomplete") is True
+                or _has_transient_gap(rec)
+                or (days is None and day <= finalize_cutoff and rec.get("finalized") is False)
+            )
+            if needs_retry:
+                extra_dates.append(day)
+                seen.add(day)
+    return base_dates + extra_dates
 
 
 async def sync_daily_records(
@@ -4700,6 +4795,7 @@ async def sync_daily_records(
             and isinstance(cached, dict)
             and day <= finalize_cutoff
             and cached.get("finalized") is True
+            and not cached.get("incomplete")
             and not _has_transient_gap(cached)
         )
 
@@ -4735,11 +4831,21 @@ async def sync_daily_records(
                         "get_auto_detected_activities",
                         {"date": day_str, "enrich": True},
                     )
-                    dh["auto_detected_events"] = ev_resp.get("events")
+                    if _has_transient_gap(ev_resp):
+                        cached["finalized"] = False
+                        cached["incomplete"] = True
+                    else:
+                        dh["auto_detected_events"] = ev_resp.get("events")
                 if needs_sleep_hr_backfill:
-                    cached["sleep_and_hrv"] = await client.call_tool(
+                    new_sh = await client.call_tool(
                         "get_sleep_and_hrv",
                         {"date": day_str, "include_timeseries": True},
+                    )
+                    if _has_transient_gap(new_sh):
+                        cached["finalized"] = False
+                        cached["incomplete"] = True
+                    cached["sleep_and_hrv"] = _fill_transient_gaps(
+                        new_sh, cached.get("sleep_and_hrv")
                     )
             except RateLimitError as exc:
                 logger.warning(
@@ -4783,7 +4889,7 @@ async def sync_daily_records(
 
         record = {
             "date": day_str,
-            "fetched_at": datetime.datetime.now(datetime.timezone.utc).strftime(
+            "fetched_at": datetime.datetime.now(datetime.UTC).strftime(
                 "%Y-%m-%dT%H:%M:%SZ"
             ),
             "finalized": day <= finalize_cutoff,
@@ -4791,10 +4897,16 @@ async def sync_daily_records(
             "sleep_and_hrv": sleep_hrv,
             "training_metrics": training,
         }
-        if _has_transient_gap(record):
+        has_gap = _has_transient_gap(record)
+        merged = _fill_transient_gaps(record, cached)
+        if has_gap:
             logger.warning("Incomplete fetch for %s; a later sync will retry it.", day_str)
-            record["finalized"] = False
-        _atomic_write_json(day_path, _fill_transient_gaps(record, cached))
+            merged["finalized"] = False
+            merged["incomplete"] = True
+        else:
+            merged["finalized"] = day <= finalize_cutoff
+            merged.pop("incomplete", None)
+        _atomic_write_json(day_path, merged)
         fetched += 1
         if fetched % 15 == 0 or idx == len(dates) - 1:
             logger.info(
@@ -4817,11 +4929,12 @@ async def run_sync(args: argparse.Namespace, *, client: Any | None = None) -> in
     """Run the sync pipeline, refusing to overlap another sync of the same data directory."""
     data_dir = Path(args.data_dir).expanduser().resolve()
     data_dir.mkdir(parents=True, exist_ok=True)
-    with (data_dir / ".sync.lock").open("w") as lock:
-        try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError as exc:
-            raise RuntimeError(f"Another sync is already running for {data_dir}.") from exc
+    with (data_dir / ".sync.lock").open("a", encoding="utf-8") as lock:
+        if fcntl is not None:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError as exc:
+                raise RuntimeError(f"Another sync is already running for {data_dir}.") from exc
         return await _run_sync_locked(args, client=client)
 
 
@@ -4936,7 +5049,7 @@ async def _run_sync_locked(args: argparse.Namespace, *, client: Any | None = Non
         )
 
     state = {
-        "last_sync_utc": datetime.datetime.now(datetime.timezone.utc).strftime(
+        "last_sync_utc": datetime.datetime.now(datetime.UTC).strftime(
             "%Y-%m-%dT%H:%M:%SZ"
         ),
         "data_dir": str(data_dir),

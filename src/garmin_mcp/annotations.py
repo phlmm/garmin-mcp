@@ -20,7 +20,7 @@ def _validate_date(value: str, field_name: str = "date") -> str:
 
 
 def _utc_now_iso() -> str:
-    return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    return datetime.datetime.now(datetime.UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 def annotations_db_path(data_dir: Path) -> Path:
@@ -393,7 +393,9 @@ def record_lab_results(
     }
 
 
-def load_recent_annotations(data_dir: Path, limit: int = 15) -> dict[str, list[dict[str, Any]]]:
+def load_recent_annotations(
+    data_dir: Path, limit: int | None = 15
+) -> dict[str, list[dict[str, Any]]]:
     """Read recent rows from annotations.db if it exists, without creating it."""
     empty: dict[str, list[dict[str, Any]]] = {
         "manual_metrics": [],
@@ -422,10 +424,18 @@ def load_recent_annotations(data_dir: Path, limit: int = 15) -> dict[str, list[d
             ).fetchone()
             if not exists:
                 continue
-            rows = conn.execute(
-                f"SELECT * FROM {table} ORDER BY {order_by} LIMIT ?",
-                (limit,),
-            ).fetchall()
+            if limit == 0:
+                out[table] = []
+                continue
+            if limit is None or limit < 0:
+                rows = conn.execute(
+                    f"SELECT * FROM {table} ORDER BY {order_by}"
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    f"SELECT * FROM {table} ORDER BY {order_by} LIMIT ?",
+                    (limit,),
+                ).fetchall()
             out[table] = [dict(r) for r in rows]
         return out
     except sqlite3.Error:

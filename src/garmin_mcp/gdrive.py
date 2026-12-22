@@ -187,14 +187,14 @@ def _drive_upsert_file(
         return "updated"
 
     boundary = f"garminmcp-{uuid.uuid4().hex}"
-    meta = json.dumps({"name": local_path.name, "parents": [parent_id]}).encode("utf-8")
+    meta = json.dumps({"name": local_path.name, "parents": [parent_id]}).encode()
     body = (
         f"--{boundary}\r\n"
         "Content-Type: application/json; charset=UTF-8\r\n\r\n"
-    ).encode("utf-8") + meta + (
+    ).encode() + meta + (
         f"\r\n--{boundary}\r\n"
         f"Content-Type: {mime_type}\r\n\r\n"
-    ).encode("utf-8") + content + f"\r\n--{boundary}--\r\n".encode("utf-8")
+    ).encode() + content + f"\r\n--{boundary}--\r\n".encode()
 
     url = f"{DRIVE_UPLOAD_URL}?uploadType=multipart"
     _http_json(

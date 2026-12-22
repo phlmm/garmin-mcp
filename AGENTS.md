@@ -15,7 +15,7 @@ This repository provides the `garmin-connect` MCP server and a local daily sync/
 - `src/garmin_mcp/gdrive.py` (`garmin-mcp-gdrive-auth`): Optional Google Drive OAuth2 uploader and `rclone sync` mirror helper.
 
 ## Sidecar Write Tools
-All dates are `YYYY-MM-DD`. Non-empty tables are also exported to `latest/<table>.csv` and counted in `manifest.json`.
+All dates are `YYYY-MM-DD`. Non-empty tables are also exported to `latest/<table>.csv` and counted in `manifest.json` (set `[exports] export_annotations_csv = false` in `config.toml` to keep sidecar tables out of `latest/*.csv` and Google Drive mirrors).
 - `log_anthropometrics(date, waist_navel_cm, notes="")` -> `notes.manual_metrics`. One row per date; a repeat call replaces it. Range 30-250 cm.
 - `log_daily_intervention(date, category, item, dose=None, unit="", time_local="", notes="")` -> `notes.daily_tags`. Every call adds a row. Use `category` = `supplement`, `alcohol`, `sleep_disruption`, or `vitality` (convention, not enforced); `time_local` as `HH:MM`.
 - `log_lab_results(draw_date, fasted, washout_days=0, markers_json, notes="")` -> `notes.lab_results`. One row per date and marker; a repeat call replaces it. `markers_json` example: `{"shbg": 38.0, "ferritin": {"value": 90, "unit": "ug/L", "ref_low": 30, "ref_high": 400}}`.

@@ -5,8 +5,9 @@ import getpass
 import os
 import sys
 import threading
+from collections.abc import Callable
 from pathlib import Path
-from typing import Any, Callable, TypeVar
+from typing import Any, TypeVar
 
 from garminconnect import (
     Garmin,
@@ -51,9 +52,11 @@ class GarminSession:
         self._client: Any | None = None
         self._login_lock = threading.Lock()
 
-    def reset(self) -> None:
-        """Drop the cached Garmin client instance."""
-        self._client = None
+    def reset(self, expected_client: Any | None = None) -> None:
+        """Drop the cached Garmin client instance if it matches expected_client."""
+        with self._login_lock:
+            if expected_client is None or self._client is expected_client:
+                self._client = None
 
     def get_client(self) -> Any:
         """Return an authenticated Garmin client loaded from saved tokens."""
@@ -77,10 +80,11 @@ class GarminSession:
 
     def call(self, fn: Callable[[Any], T]) -> T:
         """Run a Garmin API call and reload tokens once if auth fails."""
+        client = self.get_client()
         try:
-            return fn(self.get_client())
+            return fn(client)
         except GarminConnectAuthenticationError:
-            self.reset()
+            self.reset(client)
             try:
                 return fn(self.get_client())
             except GarminConnectAuthenticationError as exc:

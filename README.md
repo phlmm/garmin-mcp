@@ -120,7 +120,7 @@ Subsequent incremental runs refresh only the last `--refresh-days` (default `3`)
 | `latest/fitness_benchmarks.csv` | 52-week Fitness Age, 12-month race predictions, 52-week endurance score, and fastest running splits |
 | `latest/activity_splits.csv` | Per-lap/km splits and running dynamics for recent workouts |
 | `latest/strength_sets.csv` | Set-by-set exercise classification, reps, and weights (kg) for strength sessions |
-| `latest/manual_metrics.csv`, `latest/daily_tags.csv`, `latest/lab_results.csv` | Copies of the `annotations.db` tables, written only when they have rows (included in any Google Drive mirror) |
+| `latest/manual_metrics.csv`, `latest/daily_tags.csv`, `latest/lab_results.csv` | Copies of the `annotations.db` tables, written only when they have rows (included in any Google Drive mirror unless `[exports] export_annotations_csv = false` is set in `config.toml`) |
 | `latest/charts/*.png` | 90-day recovery, 90-day training load, body composition history, running efficiency, and long-term weekly wellness charts |
 | `health.db` | Local SQLite database queried read-only via `query_local_health_db` |
 | `profile_context.md` | Optional personal goals, injuries, and notes automatically embedded into `health_brief.md` |
