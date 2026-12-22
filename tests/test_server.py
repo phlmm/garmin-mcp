@@ -7,6 +7,8 @@ import json
 import os
 import stat
 import sys
+import threading
+import time
 import zipfile
 from pathlib import Path
 from typing import Any
@@ -15,7 +17,7 @@ import pytest
 from garminconnect import GarminConnectAuthenticationError
 from mcp.client.session import ClientSession
 from mcp.client.stdio import StdioServerParameters, stdio_client
-from mcp.server.mcpserver.exceptions import ToolError
+from mcp.server.mcpserver.exceptions import ResourceNotFoundError, ToolError
 
 from garmin_mcp import auth, db, server
 
@@ -920,3 +922,60 @@ def test_sync_health_data_tool_uses_in_process_client(
         "gdrive_remote": "gdrive:GarminHealth",
         "client_type": "InProcessGarminClient",
     }
+
+
+def test_query_allows_replace_function_and_stops_runaway_sql(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db.build_health_db(tmp_path, {"t": (["name"], [{"name": "a-b"}])})
+    res = server.query_local_health_db("SELECT replace(name, '-', '') AS n FROM t", data_dir=str(tmp_path))
+    assert res["rows"] == [{"n": "ab"}]
+    with pytest.raises(ToolError, match="not permitted"):
+        server.query_local_health_db("WITH x AS (SELECT 1) REPLACE INTO t VALUES ('z')", data_dir=str(tmp_path))
+
+    monkeypatch.setattr(server, "SQL_TIMEOUT_SECONDS", 0.05)
+    with pytest.raises(ToolError, match="time limit"):
+        server.query_local_health_db(
+            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n) SELECT count(*) FROM n",
+            data_dir=str(tmp_path),
+        )
+
+
+def test_tool_annotations_and_readable_resource_errors(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    tools = asyncio.run(server.mcp.list_tools())
+    writers = {t.name for t in tools if not (t.annotations and t.annotations.read_only_hint)}
+    assert writers == {
+        "download_activity_file",
+        "log_anthropometrics",
+        "log_daily_intervention",
+        "log_lab_results",
+        "push_structured_workout",
+        "sync_health_data",
+    }
+
+    monkeypatch.setenv("GARMIN_DATA_DIR", str(tmp_path))
+    with pytest.raises(ResourceNotFoundError, match="Run sync_health_data first"):
+        asyncio.run(server.mcp.read_resource("garmin://brief/latest"))
+    with pytest.raises(ResourceNotFoundError, match="not found under"):
+        asyncio.run(server.mcp.read_resource("garmin://charts/missing"))
+
+
+def test_parallel_calls_log_in_once(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    (tmp_path / "garmin_tokens.json").write_text("{}", encoding="utf-8")
+    logins: list[int] = []
+
+    class SlowGarmin:
+        def login(self, tokenstore: str) -> None:
+            logins.append(1)
+            time.sleep(0.05)
+
+    monkeypatch.setattr(auth, "Garmin", SlowGarmin)
+    session = auth.GarminSession(str(tmp_path))
+    threads = [threading.Thread(target=session.get_client) for _ in range(4)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert len(logins) == 1

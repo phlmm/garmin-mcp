@@ -3,15 +3,17 @@ from __future__ import annotations
 import asyncio
 import csv
 import datetime
+import fcntl
 import io
 import json
 import stat
 from pathlib import Path
 from typing import Any
+from zoneinfo import ZoneInfo
 
 import pytest
 
-from garmin_mcp import auth, gdrive, promote, report, server, sync
+from garmin_mcp import annotations, auth, gdrive, promote, report, server, sync
 
 
 class FakeMcpClient:
@@ -1690,3 +1692,173 @@ def test_p1_strength_ghost_set_weigh_in_dedup_zone_drift_and_rclone_sync(
     assert cmds[0][:2] == ["rclone", "sync"]
 
 
+
+
+def test_transient_section_failure_is_retried_and_keeps_cached_data(tmp_path: Path) -> None:
+    today = datetime.date(2026, 12, 5)
+    day = datetime.date(2026, 11, 30)
+    day_path = tmp_path / "daily" / f"{day}.json"
+    outage = {"unavailable": "API Error 503 - service down"}
+
+    class FlakyClient(FakeMcpClient):
+        failing = True
+
+        async def call_tool(
+            self, name: str, arguments: dict[str, Any] | None = None
+        ) -> dict[str, Any]:
+            result = await super().call_tool(name, arguments)
+            if self.failing and name == "get_sleep_and_hrv":
+                return {**result, "sleep": outage}
+            return result
+
+    client = FlakyClient(today=today)
+
+    def _sync(force: bool = False) -> dict[str, Any]:
+        stats = asyncio.run(
+            sync.sync_daily_records(
+                client, tmp_path, today=today, dates=[day], refresh_days=3, delay=0.0, force=force
+            )
+        )
+        assert stats["fetched"] == 1
+        return json.loads(day_path.read_text(encoding="utf-8"))
+
+    first = _sync()
+    assert first["finalized"] is False
+    assert first["sleep_and_hrv"]["sleep"] == outage
+
+    # A day an older version finalized with a gap is fetched again.
+    day_path.write_text(json.dumps({**first, "finalized": True}), encoding="utf-8")
+    client.failing = False
+    healed = _sync()
+    # The permanent "not supported" hill_score marker must not block finalizing.
+    assert healed["finalized"] is True
+
+    client.failing = True
+    kept = _sync(force=True)
+    assert kept["finalized"] is False
+    assert kept["sleep_and_hrv"]["sleep"] == healed["sleep_and_hrv"]["sleep"]
+
+
+def test_run_sync_refuses_to_overlap(tmp_path: Path) -> None:
+    args = sync.build_parser().parse_args(["--data-dir", str(tmp_path), "--export-only"])
+    with (tmp_path / ".sync.lock").open("w") as held:
+        fcntl.flock(held, fcntl.LOCK_EX)
+        with pytest.raises(RuntimeError, match="already running"):
+            asyncio.run(sync.run_sync(args))
+
+
+def _weigh_in(pk: int, local: str, kg: float) -> dict[str, Any]:
+    ts = datetime.datetime.fromisoformat(f"{local}+02:00")
+    return {
+        "samplePk": pk,
+        "calendarDate": local[:10],
+        "timestampGMT": int(ts.timestamp() * 1000),
+        "weight": kg * 1000,
+        "sourceType": "INDEX_SCALE",
+    }
+
+
+@pytest.mark.parametrize(
+    ("wake", "weigh", "workout", "context", "included"),
+    [
+        ("05:20:00", "07:35:00", None, "FASTED_MORNING", 1),
+        ("04:30:00", "07:10:00", None, "FASTED_MORNING", 1),
+        ("05:20:00", "07:35:00", "06:00:00", "FED_DAYTIME", 1),  # trained first
+        ("07:00:00", "09:31:00", None, "FED_DAYTIME", 1),  # past 09:30
+        ("05:00:00", "08:31:00", None, "FED_DAYTIME", 1),  # past 3.5 h
+        ("06:00:00", "19:00:00", None, "FED_DAYTIME", 0),
+        ("06:00:00", "19:00:00", "18:50:00", "INTRA_WORKOUT", 0),
+    ],
+)
+def test_weigh_in_context_and_trend_eligibility(
+    wake: str, weigh: str, workout: str | None, context: str, included: int
+) -> None:
+    def _utc(clock: str) -> datetime.datetime:
+        return datetime.datetime.fromisoformat(f"2026-03-10T{clock}+02:00").astimezone(datetime.timezone.utc)
+
+    intervals = [(_utc(workout), _utc(workout) + datetime.timedelta(minutes=30))] if workout else []
+    rows = sync._process_weigh_ins(
+        [_weigh_in(1, f"2026-03-10T{weigh}", 80.0)],
+        ZoneInfo("Europe/Sofia"),
+        {"2026-03-10": _utc(wake)},
+        intervals,
+    )
+    assert (rows[0]["weigh_in_context"], rows[0]["included_in_trend"]) == (context, included)
+
+
+@pytest.mark.parametrize(
+    ("local", "expected"),
+    [
+        ("2018-06-10T23:31:00", "2018-06-10T23:30:00+03:00"),
+        ("2018-06-10T21:30:00", "2018-06-10T21:30:00+01:00"),
+        ("2018-06-11T02:15:00", "2018-06-11T02:15:00+05:45"),
+    ],
+)
+def test_local_offset_snaps_to_quarter_hour(local: str, expected: str) -> None:
+    utc, loc = sync._pair_utc_and_local("2018-06-10T20:30:00", local, ZoneInfo("Europe/Sofia"))
+    assert (utc, loc) == ("2018-06-10T20:30:00Z", expected)
+
+
+def test_unworn_days_do_not_count_toward_weekly_resting_hr() -> None:
+    def _hist(day: str, steps: int | None) -> dict[str, Any]:
+        row = {col: None for col in sync.DAILY_HEALTH_COLUMNS}
+        return {**row, "date": day, "steps": steps, "resting_hr": 70}
+
+    hist = {
+        "2019-03-01": _hist("2019-03-01", 0),
+        "2019-03-02": _hist("2019-03-02", 0),  # has a recorded workout
+        "2019-03-03": _hist("2019-03-03", None),  # steps unknown, not zero
+    }
+    rows = sync._merge_daily_rows(hist, [], recorded_dates={"2019-03-02"})
+    assert [json.loads(r["data_quality_flags"]) for r in rows] == [["PROVISIONAL_RHR"], [], []]
+    weekly = sync._build_weekly_summary(rows[:1], [], [], ref_today=datetime.date(2026, 12, 22))
+    assert weekly[0]["avg_resting_hr"] is None
+
+
+def test_steep_road_profile_run_and_sidecar_exports(tmp_path: Path) -> None:
+    raw_dir = tmp_path / "raw"
+    raw_dir.mkdir()
+
+    def _run(aid: int, secs: float, climb: float) -> dict[str, Any]:
+        return {
+            "activityId": aid,
+            "startTimeLocal": "2026-03-07 09:00:00",
+            "startTimeGMT": "2026-03-07 07:00:00",
+            "activityType": {"typeKey": "running"},
+            "distance": 10000.0,
+            "duration": secs,
+            "elevationGain": climb,
+        }
+
+    # The mountain run is faster here, so without the guard it would take the road best.
+    acts = {"1": _run(1, 3000.0, 800.0), "2": _run(2, 3300.0, 60.0)}
+    (raw_dir / "activities.json").write_text(json.dumps({"activities": acts}), encoding="utf-8")
+    splits = [
+        {"distance": 5000, "activityId": aid, "activityDate": "2026-03-07", "time": secs}
+        for aid, secs in ((1, 1400.0), (2, 1600.0))
+    ]
+    (raw_dir / "athlete_profile.json").write_text(
+        json.dumps({"fastest_splits_running": splits}), encoding="utf-8"
+    )
+    annotations.record_anthropometrics(tmp_path, date="2026-03-10", waist_navel_cm=90.0)
+    for i in range(20):
+        annotations.record_daily_intervention(
+            tmp_path, date="2026-03-10", category="supplement", item=f"item{i}"
+        )
+
+    manifest = sync.generate_exports(tmp_path, skip_charts=True, today=datetime.date(2026, 12, 22))["manifest"]
+    latest = tmp_path / "latest"
+    with (latest / "fitness_benchmarks.csv").open(encoding="utf-8") as fh:
+        best = {r["category"]: r["details"] for r in csv.DictReader(fh)}
+    assert "activity=2" in best["road_activity_best"]
+    assert "activity=1" in best["trail_activity_best"]
+    brief = (latest / "health_brief.md").read_text(encoding="utf-8")
+    road_table = brief.split("### Fastest Road Running")[1].split("### ")[0]
+    assert "activity=2" in road_table and "activity=1" not in road_table
+
+    with (latest / "daily_tags.csv").open(encoding="utf-8") as fh:
+        assert len(list(csv.DictReader(fh))) == 20
+    assert manifest["row_counts"]["manual_metrics"] == 1
+    assert manifest["row_counts"]["daily_tags"] == 20
+    assert not (latest / "lab_results.csv").exists()
+    assert "lab_results" not in manifest["row_counts"]

@@ -7,6 +7,7 @@ import os
 import re
 import sqlite3
 import sys
+import time
 import zipfile
 from pathlib import Path
 from typing import Any, Callable
@@ -20,7 +21,8 @@ from garminconnect import (
     GarminConnectTooManyRequestsError,
 )
 from mcp.server.mcpserver import MCPServer
-from mcp.server.mcpserver.exceptions import ToolError
+from mcp.server.mcpserver.exceptions import ResourceNotFoundError, ToolError
+from mcp.types import ToolAnnotations
 
 from garmin_mcp.annotations import (
     ensure_annotations_db,
@@ -36,16 +38,20 @@ logger = logging.getLogger(__name__)
 
 mcp = MCPServer("garmin-connect")
 
+READ_ONLY = ToolAnnotations(read_only_hint=True)
+ADDITIVE = ToolAnnotations(read_only_hint=False, destructive_hint=False)
+
 DEFAULT_EXPORT_DIR = "~/Downloads/garmin-exports"
 DEFAULT_DATA_DIR = "~/garmin-health-data"
 MAX_FIT_BYTES = 100 * 1024 * 1024
+SQL_TIMEOUT_SECONDS = 30.0
 DATE_PATTERN = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 READ_ONLY_SQL_START = re.compile(
     r"^(?:SELECT|WITH|EXPLAIN|PRAGMA\s+(?:TABLE_INFO|TABLE_LIST)\b)",
     re.IGNORECASE,
 )
 FORBIDDEN_SQL_KEYWORDS = re.compile(
-    r"\b(?:INSERT|UPDATE|DELETE|DROP|ALTER|ATTACH|DETACH|CREATE|REPLACE|VACUUM|REINDEX|ANALYZE)\b",
+    r"\b(?:INSERT|UPDATE|DELETE|DROP|ALTER|ATTACH|DETACH|CREATE|REPLACE(?!\s*\()|VACUUM|REINDEX|ANALYZE)\b",
     re.IGNORECASE,
 )
 
@@ -142,6 +148,9 @@ def _run_tool(fn: Callable[[], dict[str, Any]]) -> dict[str, Any]:
     except (
         ValueError,
         RuntimeError,
+        OSError,
+        sqlite3.Error,
+        zipfile.BadZipFile,
         GarminConnectAuthenticationError,
         GarminConnectTooManyRequestsError,
         GarminConnectConnectionError,
@@ -151,7 +160,7 @@ def _run_tool(fn: Callable[[], dict[str, Any]]) -> dict[str, Any]:
         raise ToolError(str(exc)) from exc
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def get_user_and_devices() -> dict[str, Any]:
     """Get Garmin account display name, unit system, and registered devices."""
 
@@ -201,7 +210,7 @@ def _enrich_auto_events(events: Any, hr_data: Any, stress_data: Any) -> Any:
     bb_samples: list[tuple[int, float]] = []
     if isinstance(stress_data, dict):
         for row in stress_data.get("bodyBatteryValuesArray") or []:
-            if not isinstance(row, list) or not isinstance(row[0], (int, float)):
+            if not isinstance(row, list) or not row or not isinstance(row[0], (int, float)):
                 continue
             level: Any = None
             if len(row) >= 3 and isinstance(row[2], (int, float)) and row[2] >= 0:
@@ -248,7 +257,7 @@ def _enrich_auto_events(events: Any, hr_data: Any, stress_data: Any) -> Any:
     return enriched
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def get_daily_health(
     date: str | None = None,
     include_timeseries: bool = False,
@@ -283,7 +292,7 @@ def get_daily_health(
     return _run_tool(_run)
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def get_steps_range(start_date: str, end_date: str) -> dict[str, Any]:
     """Get daily step totals between start_date and end_date (YYYY-MM-DD)."""
 
@@ -295,7 +304,7 @@ def get_steps_range(start_date: str, end_date: str) -> dict[str, Any]:
     return _run_tool(_run)
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def get_sleep_and_hrv(
     date: str | None = None,
     include_timeseries: bool = False,
@@ -318,7 +327,7 @@ def get_sleep_and_hrv(
     return _run_tool(_run)
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def list_activities(
     limit: int = 20,
     start: int = 0,
@@ -361,7 +370,7 @@ def list_activities(
     return _run_tool(_run)
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def get_activity_details(
     activity_id: int,
     include_timeseries: bool = False,
@@ -392,7 +401,7 @@ def get_activity_details(
     return _run_tool(_run)
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def list_workouts(limit: int = 20, start: int = 0) -> dict[str, Any]:
     """List saved workouts from Garmin Connect."""
 
@@ -407,7 +416,7 @@ def list_workouts(limit: int = 20, start: int = 0) -> dict[str, Any]:
     return _run_tool(_run)
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def get_training_metrics(date: str | None = None) -> dict[str, Any]:
     """Get training readiness, status, VO2 max, race predictions, endurance, and hill score."""
 
@@ -436,7 +445,7 @@ def get_training_metrics(date: str | None = None) -> dict[str, Any]:
     return _run_tool(_run)
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def get_body_and_hydration(
     start_date: str | None = None,
     end_date: str | None = None,
@@ -530,7 +539,7 @@ def download_activity_file(
     return _run_tool(_run)
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def get_auto_detected_activities(
     date: str | None = None,
     enrich: bool = False,
@@ -556,7 +565,7 @@ def get_auto_detected_activities(
     return _run_tool(_run)
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def get_records_and_gear() -> dict[str, Any]:
     """Get personal records, PR type definitions, gear mileage, lactate threshold, and goals."""
 
@@ -572,7 +581,7 @@ def get_records_and_gear() -> dict[str, Any]:
     return _run_tool(lambda: session.call(_fetch))
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def get_athlete_profile(date: str | None = None) -> dict[str, Any]:
     """Get biometrics, HR/power zones, Fitness Age, lifetime totals, goals, fastest splits, courses, and badges."""
 
@@ -626,7 +635,7 @@ def get_athlete_profile(date: str | None = None) -> dict[str, Any]:
     return _run_tool(_run)
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def get_historical_wellness_range(start_date: str, end_date: str) -> dict[str, Any]:
     """Get multi-day daily steps, RHR, sleep, HRV, readiness, hill score, and VO2 max ranges (max 366 days)."""
 
@@ -679,7 +688,7 @@ def _validate_read_only_sql(sql: str) -> str:
     return clean
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def query_local_health_db(
     sql: str,
     max_rows: int = 100,
@@ -692,8 +701,7 @@ def query_local_health_db(
             raise ValueError("max_rows must be an integer between 1 and 1000.")
         clean_sql = _validate_read_only_sql(sql)
 
-        base = data_dir or os.environ.get("GARMIN_DATA_DIR") or DEFAULT_DATA_DIR
-        data_root = Path(base).expanduser().resolve()
+        data_root = _resolve_data_root(data_dir)
         db_path = data_root / "health.db"
         if not db_path.is_file():
             raise RuntimeError(
@@ -714,6 +722,8 @@ def query_local_health_db(
                 (f"file:{notes_db_path}?mode=ro",),
             )
             conn.execute("PRAGMA query_only = ON")
+            deadline = time.monotonic() + SQL_TIMEOUT_SECONDS
+            conn.set_progress_handler(lambda: time.monotonic() > deadline, 10_000)
             cursor = conn.execute(clean_sql)
             columns = [desc[0] for desc in (cursor.description or [])]
             fetched = cursor.fetchmany(max_rows + 1)
@@ -728,6 +738,10 @@ def query_local_health_db(
                 "rows": [dict(zip(columns, row)) for row in rows_slice],
             }
         except sqlite3.Error as exc:
+            if getattr(exc, "sqlite_errorcode", None) == sqlite3.SQLITE_INTERRUPT:
+                raise ValueError(
+                    f"SQL query exceeded the {SQL_TIMEOUT_SECONDS:g}s time limit."
+                ) from exc
             raise ValueError(f"SQL query error: {exc}") from exc
         finally:
             conn.close()
@@ -760,7 +774,7 @@ def log_anthropometrics(
     return _run_tool(_run)
 
 
-@mcp.tool()
+@mcp.tool(annotations=ADDITIVE)
 def log_daily_intervention(
     date: str,
     category: str,
@@ -771,7 +785,11 @@ def log_daily_intervention(
     notes: str = "",
     data_dir: str | None = None,
 ) -> dict[str, Any]:
-    """Log a daily intervention, supplement, alcohol intake, sleep disruption, or vitality signal in annotations.db."""
+    """Log a daily intervention or confounder in annotations.db.
+
+    Use one of these category tags so entries group consistently: supplement, alcohol,
+    sleep_disruption, vitality. Each call adds a row, so do not repeat a successful call.
+    """
 
     def _run() -> dict[str, Any]:
         return record_daily_intervention(
@@ -916,7 +934,7 @@ def _read_text_resource(rel_path: str) -> str:
     data_root = _resolve_data_root()
     target = (data_root / rel_path).resolve()
     if not target.is_file():
-        raise FileNotFoundError(f"Resource file not found at {target}. Run sync_health_data first.")
+        raise ResourceNotFoundError(f"Resource file not found at {target}. Run sync_health_data first.")
     return target.read_text(encoding="utf-8")
 
 
@@ -966,12 +984,12 @@ def resource_trend_chart(chart_name: str) -> bytes:
     """Return PNG bytes for a chart name under latest/charts/."""
     clean = str(chart_name or "").strip()
     if not clean or "/" in clean or "\\" in clean or ".." in clean:
-        raise ValueError(f"Invalid chart name '{chart_name}'.")
+        raise ResourceNotFoundError(f"Invalid chart name '{chart_name}'.")
     filename = clean if clean.lower().endswith(".png") else f"{clean}.png"
     charts_dir = (_resolve_data_root() / "latest" / "charts").resolve()
     target = (charts_dir / filename).resolve()
     if target.parent != charts_dir or not target.is_file():
-        raise FileNotFoundError(f"Chart '{filename}' not found under {charts_dir}.")
+        raise ResourceNotFoundError(f"Chart '{filename}' not found under {charts_dir}.")
     return target.read_bytes()
 
 

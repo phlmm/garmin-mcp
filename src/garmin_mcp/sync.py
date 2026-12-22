@@ -5,6 +5,7 @@ import asyncio
 import csv
 import datetime
 from decimal import Decimal, ROUND_HALF_UP
+import fcntl
 import hashlib
 import json
 import logging
@@ -51,6 +52,9 @@ DEFAULT_TIMEZONE = "Europe/Sofia"
 PARTIAL_DAY_DURATION_MS = 82_800_000
 DETAIL_INVALIDATE_DAYS = 14
 WEIGH_IN_CLUSTER_SECS = 900.0
+FASTED_WINDOW_MIN = 120.0
+FASTED_EXTENDED_WINDOW_MIN = 210.0
+FASTED_EXTENDED_CUTOFF_LOCAL = datetime.time(9, 30)
 SCALE_PREFER_WINDOW_DAYS = 30
 EWMA_ALPHA_7D = 2.0 / (7.0 + 1.0)
 EWMA_MAX_CARRY_DAYS = 14
@@ -105,6 +109,7 @@ MORNING_FINALIZED_COLS = frozenset(
     }
 )
 ROAD_RUNNING_TYPES = frozenset({"running", "treadmill_running", "track_running", "street_running"})
+TRAIL_CLIMB_M_PER_KM = 30.0
 STANDARD_RACE_DISTANCES: tuple[tuple[str, float, float], ...] = (
     ("5K", 4950.0, 5300.0),
     ("10K", 9900.0, 10600.0),
@@ -464,6 +469,26 @@ def _is_transient_message(message: str) -> bool:
     )
 
 
+def _has_transient_gap(value: Any) -> bool:
+    """Return True if any section failed on a temporary error rather than being unsupported."""
+    if not isinstance(value, dict):
+        return False
+    return _is_transient_message(str(value.get("unavailable") or "")) or any(
+        _has_transient_gap(v) for v in value.values()
+    )
+
+
+def _fill_transient_gaps(new: Any, old: Any) -> Any:
+    """Keep previously cached sections where the new fetch failed on a temporary error."""
+    if not isinstance(new, dict) or old is None:
+        return new
+    if _is_transient_message(str(new.get("unavailable") or "")):
+        return old
+    if not isinstance(old, dict):
+        return new
+    return {k: _fill_transient_gaps(v, old.get(k)) for k, v in new.items()}
+
+
 def _atomic_write_text(path: Path, text: str) -> None:
     """Write text atomically using a temporary file in the target directory."""
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -676,6 +701,15 @@ def _format_local_iso(
     return local_dt.strftime("%Y-%m-%dT%H:%M:%S") + offset_fmt
 
 
+def _utc_offset(
+    utc_dt: datetime.datetime, local_naive: datetime.datetime
+) -> datetime.timedelta | None:
+    """Derive the UTC offset, snapped to 15 min because Garmin local/GMT pairs can drift by a minute."""
+    raw_s = (local_naive - utc_dt.replace(tzinfo=None)).total_seconds()
+    offset = datetime.timedelta(minutes=15 * round(raw_s / 900.0))
+    return offset if abs(offset) <= datetime.timedelta(hours=14) else None
+
+
 def _pair_utc_and_local(
     gmt_val: Any,
     local_val: Any,
@@ -687,10 +721,9 @@ def _pair_utc_and_local(
     local_naive = _parse_local_dt(local_val)
 
     if utc_dt is not None and local_naive is not None:
-        raw_offset_s = (local_naive - utc_dt.replace(tzinfo=None)).total_seconds()
-        offset_mins = int(round(raw_offset_s / 60.0))
-        if -14 * 60 <= offset_mins <= 14 * 60:
-            tz_obj = datetime.timezone(datetime.timedelta(minutes=offset_mins))
+        offset = _utc_offset(utc_dt, local_naive)
+        if offset is not None:
+            tz_obj = datetime.timezone(offset)
             return _format_utc_z(utc_dt), _format_local_iso(utc_dt, tz_obj)
 
     if utc_dt is not None:
@@ -1156,9 +1189,7 @@ def _compute_sleep_architecture(
     if start_dt is not None:
         sl_naive = _parse_local_dt(s_loc)
         if sl_naive is not None:
-            mins = int(round((sl_naive - start_dt.replace(tzinfo=None)).total_seconds() / 60.0))
-            if -14 * 60 <= mins <= 14 * 60:
-                tz_offset = datetime.timedelta(minutes=mins)
+            tz_offset = _utc_offset(start_dt, sl_naive)
 
     hr_first: float | None = None
     hr_second: float | None = None
@@ -2062,13 +2093,19 @@ def _process_weigh_ins(
             continue
 
         sleep_end_dt = sleep_end_by_date.get(row["date"])
+        loc_dt = _parse_local_dt(row["timestamp_local"])
         is_fasted = False
         if ts_dt is not None and sleep_end_dt is not None:
             delta_min = (ts_dt - sleep_end_dt).total_seconds() / 60.0
-            if -30.0 <= delta_min <= 120.0:
+            if -30.0 <= delta_min <= FASTED_WINDOW_MIN:
                 is_fasted = True
+            elif FASTED_WINDOW_MIN < delta_min <= FASTED_EXTENDED_WINDOW_MIN:
+                is_fasted = (
+                    loc_dt is not None
+                    and loc_dt.time() < FASTED_EXTENDED_CUTOFF_LOCAL
+                    and not any(sleep_end_dt <= a_start < ts_dt for a_start, _ in act_intervals_utc)
+                )
         else:
-            loc_dt = _parse_local_dt(row["timestamp_local"])
             if loc_dt is not None:
                 hm = loc_dt.hour * 60 + loc_dt.minute
                 if 270 <= hm <= 600:
@@ -2094,6 +2131,11 @@ def _process_weigh_ins(
                     eligible_source = False
             except ValueError:
                 pass
+        loc_dt = _parse_local_dt(row["timestamp_local"])
+        if row["weigh_in_context"] == "INTRA_WORKOUT" or (
+            row["weigh_in_context"] == "FED_DAYTIME" and loc_dt is not None and loc_dt.hour >= 12
+        ):
+            eligible_source = False
         row["included_in_trend"] = 1 if eligible_source else 0
         if eligible_source and row["weigh_in_context"] == "FASTED_MORNING":
             fasted_eligible_dates.add(row["date"])
@@ -2524,6 +2566,7 @@ def _build_historical_daily_rows(
 def _merge_daily_rows(
     hist_by_date: dict[str, dict[str, Any]],
     per_day_rows: list[dict[str, Any]],
+    recorded_dates: set[str],
 ) -> list[dict[str, Any]]:
     """Overlay detailed per-day rows onto historical range rows and sort ascending by date."""
     per_day_map = {str(r["date"]): r for r in per_day_rows if r.get("date")}
@@ -2565,8 +2608,24 @@ def _merge_daily_rows(
                 ):
                     base[col] = ""
         _apply_quality_flags_and_sanitize(base, is_per_day=False)
+        # Watch not worn: any resting HR on such a day is residual, not measured.
+        if base.get("steps") == 0 and base.get("sleep_hours") is None and d not in recorded_dates:
+            base["data_quality_flags"] = _format_flags(
+                [*_parse_flags(base["data_quality_flags"]), "PROVISIONAL_RHR"]
+            )
         merged.append(base)
     return merged
+
+
+def _running_surface(activity_type: str, elevation_gain_m: Any, distance_m: Any) -> str:
+    """Classify a run as road or trail; steep runs count as trail whatever the watch profile."""
+    if activity_type == "trail_running":
+        return "trail"
+    if activity_type not in ROAD_RUNNING_TYPES:
+        return ""
+    climb = _num(elevation_gain_m) or 0.0
+    dist_km = (_num(distance_m) or 0.0) / 1000.0
+    return "trail" if climb > TRAIL_CLIMB_M_PER_KM * dist_km > 0 else "road"
 
 
 def _flatten_athlete_profile(
@@ -2587,14 +2646,18 @@ def _flatten_athlete_profile(
     course_rows: list[dict[str, Any]] = []
     badge_rows: list[dict[str, Any]] = []
 
-    act_lookup: dict[str, tuple[str, float | None]] = {}
+    act_lookup: dict[str, tuple[str, float | None, str]] = {}
     for act in raw_activities or []:
         aid = act.get("activityId")
         if aid is None:
             continue
         at_obj = act.get("activityType")
         at_key = str(at_obj.get("typeKey") or "") if isinstance(at_obj, dict) else str(at_obj or "")
-        act_lookup[str(aid)] = (at_key, _round_num(act.get("elevationGain"), 0))
+        act_lookup[str(aid)] = (
+            at_key,
+            _round_num(act.get("elevationGain"), 0),
+            _running_surface(at_key, act.get("elevationGain"), act.get("distance")),
+        )
 
     for item in _as_list(athlete_payload.get("fitness_age_weekly")):
         if not isinstance(item, dict):
@@ -2686,7 +2749,7 @@ def _flatten_athlete_profile(
         label = split_labels.get(dist_int, f"{dist_int}m")
         pace = _fmt_pace(None, dist_int, secs)
         aid_str = str(item.get("activityId") or "")
-        act_type, elev_m = act_lookup.get(aid_str, ("", None))
+        act_type, elev_m, surface = act_lookup.get(aid_str, ("", None, ""))
         benchmarks.append(
             {
                 "category": "fastest_splits_running",
@@ -2696,6 +2759,7 @@ def _flatten_athlete_profile(
                 "secondary_value": dist_int,
                 "unit": "sec",
                 "activity_type": act_type,
+                "surface": surface,  # used by the brief only, not an exported column
                 "elevation_gain_m": elev_m,
                 "details": f"{_fmt_hms(secs)} ({pace}/km) activity={aid_str or '-'}",
             }
@@ -2707,12 +2771,10 @@ def _flatten_athlete_profile(
         for act in raw_activities:
             at_obj = act.get("activityType")
             at_key = str(at_obj.get("typeKey") or "") if isinstance(at_obj, dict) else str(at_obj or "")
-            if at_key in ROAD_RUNNING_TYPES:
-                cat = "road_activity_best"
-            elif at_key == "trail_running":
-                cat = "trail_activity_best"
-            else:
+            surface = _running_surface(at_key, act.get("elevationGain"), act.get("distance"))
+            if not surface:
                 continue
+            cat = f"{surface}_activity_best"
             dist_m = _num(act.get("distance"))
             dur_s = _num(act.get("duration"))
             if not dist_m or not dur_s or dur_s <= 0:
@@ -3382,7 +3444,7 @@ def _build_health_brief(
         f"- Activities coverage: {act_range}",
         f"- Body composition coverage: {body_range}",
         "",
-        "Attach `AGENTS.md`, `daily_health.csv`, `weekly_summary.csv`, `activities.csv`, `body_composition.csv`, and `fitness_benchmarks.csv` (plus `move_iq_events.csv`, `activity_splits.csv`, or `strength_sets.csv` as needed) alongside this file when uploading to gemini.google.com.",
+        "Attach `AGENTS.md`, `daily_health.csv`, `weekly_summary.csv`, `activities.csv`, `body_composition.csv`, and `fitness_benchmarks.csv` (plus `move_iq_events.csv`, `activity_splits.csv`, `strength_sets.csv`, or the sidecar `manual_metrics.csv`, `daily_tags.csv`, and `lab_results.csv` when present) alongside this file when uploading to gemini.google.com.",
         "",
     ]
 
@@ -3800,13 +3862,9 @@ def _build_health_brief(
         lines.append("## Benchmarks & Predictions Trend")
         lines.append("")
         if fastest_splits:
-            road_splits = [r for r in fastest_splits if r.get("activity_type") in ROAD_RUNNING_TYPES]
-            trail_splits = [r for r in fastest_splits if r.get("activity_type") == "trail_running"]
-            other_splits = [
-                r
-                for r in fastest_splits
-                if r.get("activity_type") not in ROAD_RUNNING_TYPES and r.get("activity_type") != "trail_running"
-            ]
+            road_splits = [r for r in fastest_splits if r.get("surface") == "road"]
+            trail_splits = [r for r in fastest_splits if r.get("surface") == "trail"]
+            other_splits = [r for r in fastest_splits if not r.get("surface")]
 
             def _render_best_table(title: str, rows_in: list[dict[str, Any]]) -> None:
                 best_by_metric: dict[str, dict[str, Any]] = {}
@@ -4006,7 +4064,11 @@ def generate_exports(
         _flatten_daily_record(rec, auto_stats_by_date, default_tz=default_tz)
         for rec in daily_records
     ]
-    daily_rows = _merge_daily_rows(hist_by_date, per_day_rows)
+    daily_rows = _merge_daily_rows(
+        hist_by_date,
+        per_day_rows,
+        recorded_dates={str(a.get("startTimeLocal") or "")[:10] for a in raw_activities},
+    )
 
     recorded_rows = [
         _flatten_activity(
@@ -4117,6 +4179,11 @@ def generate_exports(
             ("weekly_summary.csv", WEEKLY_SUMMARY_COLUMNS, weekly_rows),
             ("fitness_benchmarks.csv", FITNESS_BENCHMARKS_COLUMNS, benchmark_rows),
         ]
+        # LIMIT -1 is SQLite for "all rows".
+        sidecar_tables = {
+            name: rows for name, rows in load_recent_annotations(data_dir, limit=-1).items() if rows
+        }
+        csv_specs += [(f"{name}.csv", list(rows[0]), rows) for name, rows in sidecar_tables.items()]
         for fname, cols, rows in csv_specs:
             _atomic_write_csv(staging_dir / fname, cols, rows)
 
@@ -4158,6 +4225,7 @@ def generate_exports(
                 "fitness_benchmarks": len(benchmark_rows),
                 "weekly_summary": len(weekly_rows),
                 "body_composition": len(body_rows),
+                **{name: len(rows) for name, rows in sidecar_tables.items()},
             },
             "charts": [p.name for p in chart_paths],
         }
@@ -4297,7 +4365,11 @@ async def sync_historical_wellness(
         is_finalized_period = end_str < finalize_cutoff
 
         if not force and not full_history and isinstance(cached, dict):
-            if cached.get("finalized") is True and is_finalized_period:
+            if (
+                cached.get("finalized") is True
+                and is_finalized_period
+                and not _has_transient_gap(cached)
+            ):
                 skipped += 1
                 continue
             fetched_at_str = str(cached.get("fetched_at") or "")
@@ -4328,8 +4400,8 @@ async def sync_historical_wellness(
             break
 
         payload["fetched_at"] = now_utc.strftime("%Y-%m-%dT%H:%M:%SZ")
-        payload["finalized"] = is_finalized_period
-        _atomic_write_json(chunk_path, payload)
+        payload["finalized"] = is_finalized_period and not _has_transient_gap(payload)
+        _atomic_write_json(chunk_path, _fill_transient_gaps(payload, cached))
         fetched += 1
         if fetched % 4 == 0:
             logger.info("Historical wellness sync progress: fetched=%d (at %s)", fetched, name)
@@ -4433,9 +4505,13 @@ async def sync_activity_details(
     for act_date, act_id, act in candidates:
         detail_path = details_dir / f"{act_id}.json"
         fp = _activity_fingerprint(act)
-        if detail_path.is_file() and not force:
-            cached_detail = _read_json(detail_path)
-            if isinstance(cached_detail, dict) and "weather" in cached_detail:
+        cached_detail = _read_json(detail_path)
+        if not force:
+            if (
+                isinstance(cached_detail, dict)
+                and "weather" in cached_detail
+                and not _has_transient_gap(cached_detail)
+            ):
                 in_invalidate_win = act_date >= invalidate_cutoff
                 cached_fp = cached_detail.get("_activity_fingerprint")
                 if not in_invalidate_win or cached_fp == fp:
@@ -4454,8 +4530,9 @@ async def sync_activity_details(
                 exc,
             )
             break
-        detail["_activity_fingerprint"] = fp
-        _atomic_write_json(detail_path, detail)
+        # No fingerprint on an incomplete fetch, so the next sync retries it.
+        detail["_activity_fingerprint"] = None if _has_transient_gap(detail) else fp
+        _atomic_write_json(detail_path, _fill_transient_gaps(detail, cached_detail))
         fetched += 1
         if fetched % 15 == 0:
             logger.info("Activity details sync progress: fetched=%d", fetched)
@@ -4623,6 +4700,7 @@ async def sync_daily_records(
             and isinstance(cached, dict)
             and day <= finalize_cutoff
             and cached.get("finalized") is True
+            and not _has_transient_gap(cached)
         )
 
         if is_finalized_cached:
@@ -4713,7 +4791,10 @@ async def sync_daily_records(
             "sleep_and_hrv": sleep_hrv,
             "training_metrics": training,
         }
-        _atomic_write_json(day_path, record)
+        if _has_transient_gap(record):
+            logger.warning("Incomplete fetch for %s; a later sync will retry it.", day_str)
+            record["finalized"] = False
+        _atomic_write_json(day_path, _fill_transient_gaps(record, cached))
         fetched += 1
         if fetched % 15 == 0 or idx == len(dates) - 1:
             logger.info(
@@ -4733,6 +4814,18 @@ async def sync_daily_records(
 
 
 async def run_sync(args: argparse.Namespace, *, client: Any | None = None) -> int:
+    """Run the sync pipeline, refusing to overlap another sync of the same data directory."""
+    data_dir = Path(args.data_dir).expanduser().resolve()
+    data_dir.mkdir(parents=True, exist_ok=True)
+    with (data_dir / ".sync.lock").open("w") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise RuntimeError(f"Another sync is already running for {data_dir}.") from exc
+        return await _run_sync_locked(args, client=client)
+
+
+async def _run_sync_locked(args: argparse.Namespace, *, client: Any | None = None) -> int:
     """Execute the full or incremental Garmin sync and export pipeline."""
     data_dir = Path(args.data_dir).expanduser().resolve()
     raw_dir = data_dir / "raw"
@@ -4822,18 +4915,25 @@ async def run_sync(args: argparse.Namespace, *, client: Any | None = None) -> in
             logger.warning("Rate limited during sync: %s", exc)
             fatal_rate_limit = True
 
-    export_summary = generate_exports(data_dir, skip_charts=args.no_charts, today=today)
+    # Worker threads keep the MCP server responsive during exports and uploads.
+    export_summary = await anyio.to_thread.run_sync(
+        lambda: generate_exports(data_dir, skip_charts=args.no_charts, today=today)
+    )
 
     gdrive_summary: dict[str, Any] | None = None
     if args.gdrive_folder:
         token_path = Path(args.gdrive_token_file).expanduser() if args.gdrive_token_file else None
-        gdrive_summary = upload_dir_to_gdrive(
-            data_dir / "latest",
-            folder_name=args.gdrive_folder,
-            token_file=token_path,
+        gdrive_summary = await anyio.to_thread.run_sync(
+            lambda: upload_dir_to_gdrive(
+                data_dir / "latest",
+                folder_name=args.gdrive_folder,
+                token_file=token_path,
+            )
         )
     if args.gdrive_remote:
-        sync_dir_with_rclone(data_dir / "latest", args.gdrive_remote)
+        await anyio.to_thread.run_sync(
+            sync_dir_with_rclone, data_dir / "latest", args.gdrive_remote
+        )
 
     state = {
         "last_sync_utc": datetime.datetime.now(datetime.timezone.utc).strftime(

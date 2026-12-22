@@ -4,6 +4,7 @@ import argparse
 import getpass
 import os
 import sys
+import threading
 from pathlib import Path
 from typing import Any, Callable, TypeVar
 
@@ -48,6 +49,7 @@ class GarminSession:
     def __init__(self, token_dir_override: str | None = None) -> None:
         self._token_dir_override = token_dir_override
         self._client: Any | None = None
+        self._login_lock = threading.Lock()
 
     def reset(self) -> None:
         """Drop the cached Garmin client instance."""
@@ -55,21 +57,23 @@ class GarminSession:
 
     def get_client(self) -> Any:
         """Return an authenticated Garmin client loaded from saved tokens."""
-        if self._client is not None:
-            return self._client
+        # The MCP server runs sync tools in worker threads, so parallel calls race to log in.
+        with self._login_lock:
+            if self._client is not None:
+                return self._client
 
-        token_dir = get_token_dir(self._token_dir_override)
-        token_file = token_json_path(token_dir)
-        if not token_file.is_file():
-            raise RuntimeError(
-                f"Garmin tokens not found at {token_file}. "
-                f"Run '{LOGIN_CMD}' in a terminal first."
-            )
+            token_dir = get_token_dir(self._token_dir_override)
+            token_file = token_json_path(token_dir)
+            if not token_file.is_file():
+                raise RuntimeError(
+                    f"Garmin tokens not found at {token_file}. "
+                    f"Run '{LOGIN_CMD}' in a terminal first."
+                )
 
-        garmin = Garmin()
-        garmin.login(str(token_dir))
-        self._client = garmin
-        return garmin
+            garmin = Garmin()
+            garmin.login(str(token_dir))
+            self._client = garmin
+            return garmin
 
     def call(self, fn: Callable[[Any], T]) -> T:
         """Run a Garmin API call and reload tokens once if auth fails."""
